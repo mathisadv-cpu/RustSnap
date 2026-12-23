@@ -9,11 +9,16 @@ use std::sync::{LazyLock, Mutex};
 pub struct Settings {
     pub hotkeys: bool,
     pub auto_save: bool,
-    pub quick_copy: bool,
+    /// Ouvre la fenêtre après chaque capture, au lieu d'une simple notification.
+    pub open_editor: bool,
     pub auto_update: bool,
     pub ask_install: bool,
     pub color: usize,
+    pub marker: usize,
     pub width: f32,
+    /// Dernier mode de capture (index dans `SNIPS`).
+    pub mode: usize,
+    pub delay: u32,
 }
 
 impl Default for Settings {
@@ -21,11 +26,14 @@ impl Default for Settings {
         Settings {
             hotkeys: true,
             auto_save: true,
-            quick_copy: false,
+            open_editor: false,
             auto_update: true,
             ask_install: true,
             color: 0,
+            marker: 2,
             width: 4.0,
+            mode: 0,
+            delay: 0,
         }
     }
 }

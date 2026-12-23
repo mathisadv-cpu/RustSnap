@@ -1,21 +1,23 @@
 #![windows_subsystem = "windows"]
 
 mod capture;
+mod editor;
 mod gfx;
 mod hook;
 mod install;
 mod output;
 mod overlay;
 mod settings;
+mod shapes;
 mod update;
 
 use gfx::Image;
-use overlay::{Outcome, Overlay};
+use overlay::{Outcome, Overlay, Snip};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering::SeqCst};
 use windows::Win32::Foundation::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
@@ -28,9 +30,11 @@ const MUTEX: PCWSTR = w!("Local\\RustSnapInstance");
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_CAPTURE: u32 = WM_APP + 2;
 const WM_UPDATE: u32 = WM_APP + 3;
+const WM_OPEN: u32 = WM_APP + 4;
 
 const TIMER_UPDATE: usize = 1;
 const TIMER_INSTALL: usize = 2;
+const TIMER_SNIP: usize = 3;
 /// Les captures différées utilisent TIMER_CAPTURE + mode.
 const TIMER_CAPTURE: usize = 10;
 
@@ -56,7 +60,12 @@ static MAIN: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// Capture, dialogue ou menu en cours : pas de nouvelle capture ni de redémarrage.
 static BUSY: AtomicBool = AtomicBool::new(false);
-static LAST_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// Fenêtre ayant demandé la capture en cours : elle est masquée puis reçoit l'image.
+static SOURCE: AtomicIsize = AtomicIsize::new(0);
+static SNIP: AtomicUsize = AtomicUsize::new(0);
+/// Dernière capture (PNG), rouverte par un clic sur la notification.
+static CLICK_OPENS_LAST: AtomicBool = AtomicBool::new(false);
+static LAST: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static PENDING: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
 
 pub fn hinstance() -> HINSTANCE {
@@ -72,33 +81,86 @@ pub fn request_capture(mode: Mode) {
     post(WM_CAPTURE, mode as usize, 0);
 }
 
-fn message(text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
-    unsafe { MessageBoxW(None, &HSTRING::from(text), w!("RustSnap"), style | MB_SETFOREGROUND) }
+pub fn message(owner: Option<HWND>, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
+    unsafe { MessageBoxW(owner, &HSTRING::from(text), w!("RustSnap"), style | MB_SETFOREGROUND) }
+}
+
+/// Windows n'accorde le premier plan qu'au processus ayant reçu la dernière entrée :
+/// un déplacement de souris nul nous donne ce droit.
+pub fn to_front(hwnd: HWND) {
+    unsafe {
+        SendInput(&[INPUT { r#type: INPUT_MOUSE, ..Default::default() }], size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(Some(hwnd));
+    }
 }
 
 // ---- Captures ----
 
+/// Raccourcis clavier et menu : la capture part tout de suite.
 fn start_capture(mode: Mode) {
     if BUSY.swap(true, SeqCst) {
         return;
     }
-    let result = match mode {
-        Mode::Region => open_overlay(),
-        Mode::Screen | Mode::Window => {
-            let area = if mode == Mode::Screen { capture::current_monitor() } else { capture::active_window() };
-            capture::grab(area).map(|dib| {
-                deliver(dib.to_image(), Outcome::Copy);
-                BUSY.store(false, SeqCst);
-            })
-        }
+    SOURCE.store(0, SeqCst);
+    let area = match mode {
+        Mode::Region => return finish_capture(open_overlay(Snip::from_index(settings::get().mode))),
+        Mode::Screen => capture::current_monitor().rect,
+        Mode::Window => capture::active_window(),
     };
+    finish_capture(grab_now(area));
+}
+
+/// Bouton « Nouveau » : la fenêtre se cache, puis la capture démarre après le délai.
+pub fn snip_from(editor: HWND, snip: Snip, delay: u32) {
+    if BUSY.swap(true, SeqCst) {
+        return;
+    }
+    SOURCE.store(editor.0 as isize, SeqCst);
+    SNIP.store(snip.index(), SeqCst);
+    unsafe {
+        let _ = ShowWindow(editor, SW_HIDE);
+        SetTimer(Some(main_window()), TIMER_SNIP, (delay * 1000).max(MENU_FADE_MS), None);
+    }
+}
+
+fn delayed_snip() {
+    let snip = Snip::from_index(SNIP.load(SeqCst));
+    finish_capture(if snip == Snip::Screen {
+        grab_now(capture::current_monitor().rect)
+    } else {
+        open_overlay(snip)
+    });
+}
+
+/// En cas d'erreur, libère le verrou et rend sa fenêtre à l'utilisateur.
+fn finish_capture(result: windows::core::Result<()>) {
     if let Err(e) = result {
+        restore_source();
         BUSY.store(false, SeqCst);
         notify("Capture impossible", &e.message());
     }
 }
 
-fn open_overlay() -> windows::core::Result<()> {
+fn restore_source() -> Option<HWND> {
+    let h = SOURCE.swap(0, SeqCst);
+    let hwnd = HWND(h as *mut _);
+    if h == 0 || !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+        return None;
+    }
+    let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
+    to_front(hwnd);
+    Some(hwnd)
+}
+
+fn grab_now(area: gfx::R) -> windows::core::Result<()> {
+    let img = capture::grab(area)?.to_image();
+    deliver(img);
+    BUSY.store(false, SeqCst);
+    Ok(())
+}
+
+fn open_overlay(snip: Snip) -> windows::core::Result<()> {
     let screen = capture::virtual_screen();
     let base = capture::grab(screen)?;
     let (dx, dy) = (-screen.x0, -screen.y0);
@@ -108,61 +170,67 @@ fn open_overlay() -> windows::core::Result<()> {
         m.rect = m.rect.offset(dx, dy);
     }
     let (mx, my) = capture::cursor();
-    let s = settings::get();
-    let overlay = Overlay::new(base, windows, monitors, (mx + dx, my + dy), s.quick_copy, s.color, s.width)?;
+    let overlay = Overlay::new(base, windows, monitors, (mx + dx, my + dy), snip)?;
     overlay::show(overlay, (screen.x0, screen.y0), overlay_done)
 }
 
-fn overlay_done(outcome: Outcome, mut overlay: Box<Overlay>) {
-    let (color, width) = (overlay.color, overlay.width);
-    let s = settings::get();
-    if (s.color, s.width) != (color, width) {
-        settings::change(|s| (s.color, s.width) = (color, width));
+fn overlay_done(outcome: Outcome, overlay: Box<Overlay>) {
+    let mode = overlay.snip.index();
+    if outcome == Outcome::Take && settings::get().mode != mode {
+        settings::change(|s| s.mode = mode);
     }
-    if outcome != Outcome::Cancel {
-        match overlay.render() {
-            Ok(img) => {
-                drop(overlay);
-                deliver(img, outcome);
-            }
-            Err(e) => notify("Capture impossible", &e.message()),
+    if outcome == Outcome::Cancel {
+        restore_source();
+    } else {
+        let img = overlay.render();
+        drop(overlay);
+        match img {
+            Ok(img) => deliver(img),
+            Err(e) => return finish_capture(Err(e)),
         }
     }
     BUSY.store(false, SeqCst);
 }
 
-/// Envoie l'image vers le presse-papiers et/ou un fichier, puis prévient l'utilisateur.
-fn deliver(img: Image, outcome: Outcome) {
+/// Copie l'image, l'enregistre, puis l'affiche dans une fenêtre ou prévient l'utilisateur.
+fn deliver(img: Image) {
     let png = match output::encode_png(&img) {
         Ok(p) => p,
-        Err(e) => return notify("Capture impossible", &e.to_string()),
+        Err(e) => {
+            restore_source();
+            return notify("Capture impossible", &e.to_string());
+        }
     };
-    let asked = if outcome == Outcome::SaveAs { output::ask_path(main_window()) } else { None };
-    let saved = if let Some(path) = asked {
-        Some(std::fs::write(&path, &png).map(|_| path))
-    } else if outcome == Outcome::Save || (outcome == Outcome::Copy && settings::get().auto_save) {
-        Some(output::save(&png))
-    } else {
-        None
+    let set = settings::get();
+    let copied = output::copy(main_window(), &img, &png).map_err(|e| e.message());
+    let saved = if set.auto_save { output::save(&png).map(|_| ()).map_err(|e| e.to_string()) } else { Ok(()) };
+    *LAST.lock().unwrap() = Some(png);
+    let shown = match restore_source() {
+        Some(hwnd) => editor::show_image(hwnd, &img).is_ok(),
+        None => set.open_editor && editor::open(Some(&img)).is_ok(),
     };
-    // Dialogue annulé : l'image reste au moins disponible dans le presse-papiers.
-    let wants_copy = outcome == Outcome::Copy || (outcome == Outcome::SaveAs && saved.is_none());
-    let copied = wants_copy.then(|| output::copy(main_window(), &img, &png));
+    match (copied, saved) {
+        (Err(e), _) => notify("Copie impossible", &e),
+        (_, Err(e)) => notify("Enregistrement impossible", &e),
+        _ if !shown => {
+            notify("Capture copiée", "Cliquez ici pour l'annoter.");
+            CLICK_OPENS_LAST.store(true, SeqCst);
+        }
+        _ => {}
+    }
+}
 
-    let title = match (&copied, &saved) {
-        (Some(Err(_)), _) => "Copie impossible",
-        (_, Some(Err(_))) => "Enregistrement impossible",
-        (Some(Ok(_)), _) => "Capture copiée",
-        _ => "Capture enregistrée",
-    };
-    let text = match (&copied, &saved) {
-        (Some(Err(e)), _) => e.message(),
-        (_, Some(Err(e))) => e.to_string(),
-        (_, Some(Ok(p))) => p.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-        _ => format!("{} × {} pixels", img.w, img.h),
-    };
-    *LAST_FILE.lock().unwrap() = saved.and_then(|r| r.ok());
-    notify(title, &text);
+fn open_last() {
+    let img = LAST.lock().unwrap().as_deref().and_then(output::decode_png);
+    if let Some(img) = img {
+        report(editor::open(Some(&img)).map(|_| ()));
+    }
+}
+
+fn report(r: windows::core::Result<()>) {
+    if let Err(e) = r {
+        notify("Ouverture impossible", &e.message());
+    }
 }
 
 // ---- Zone de notification ----
@@ -199,6 +267,7 @@ fn add_tray_icon() {
 }
 
 fn notify(title: &str, text: &str) {
+    CLICK_OPENS_LAST.store(false, SeqCst);
     let mut d = tray_data();
     d.uFlags = NIF_INFO;
     d.dwInfoFlags = NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME;
@@ -207,69 +276,94 @@ fn notify(title: &str, text: &str) {
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
 }
 
-fn show_menu(hwnd: HWND) {
+/// Active les menus sombres. Fonctions non documentées mais stables depuis Windows 10 1903 ;
+/// si elles manquent, les menus restent clairs.
+fn follow_dark_mode() {
+    unsafe {
+        let Ok(lib) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        if let Some(f) = GetProcAddress(lib, windows::core::PCSTR(135 as _)) {
+            let set_preferred_app_mode: extern "system" fn(i32) -> i32 = std::mem::transmute(f);
+            set_preferred_app_mode(1);
+        }
+    }
+}
+
+/// Entrée de menu : identifiant (0 = séparateur), texte, coche.
+type Item = (usize, String, bool);
+
+fn track(owner: HWND, at: gfx::Pt, items: &[Item]) -> usize {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return 0 };
+        for (id, text, checked) in items {
+            let _ = if *id == 0 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, None)
+            } else {
+                AppendMenuW(menu, if *checked { MF_CHECKED } else { MF_STRING }, *id, &HSTRING::from(text))
+            };
+        }
+        // Sans premier plan, le menu ne se ferme pas quand on clique ailleurs.
+        let _ = SetForegroundWindow(owner);
+        let n = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.0, at.1, None, owner, None).0;
+        let _ = DestroyMenu(menu);
+        n as usize
+    }
+}
+
+/// Petit menu de choix ; renvoie l'index choisi.
+pub fn popup(owner: HWND, at: gfx::Pt, items: &[(String, bool)]) -> Option<usize> {
+    let items: Vec<Item> = items.iter().enumerate().map(|(i, t)| (i + 1, t.0.clone(), t.1)).collect();
+    track(owner, at, &items).checked_sub(1)
+}
+
+/// Menu des options, depuis l'icône ou depuis une fenêtre.
+pub fn show_menu(owner: HWND, at: gfx::Pt) {
     if BUSY.swap(true, SeqCst) {
         return;
     }
     let s = settings::get();
     let autostart = install::autostart();
-    let choice = unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            BUSY.store(false, SeqCst);
-            return;
-        };
-        let item = |id: usize, text: &str, checked: bool| {
-            let flags = if checked { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, flags, id, &HSTRING::from(text));
-        };
-        let line = || {
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
-        };
-        item(1, "Capturer une zone\tImpr écran", false);
-        item(2, "Capturer l'écran\tCtrl+Impr écran", false);
-        item(3, "Capturer une zone dans 3 s", false);
-        item(4, "Ouvrir le dossier des captures", false);
-        line();
-        item(5, "Remplacer Impr écran et Win+Maj+S", s.hotkeys);
-        item(6, "Enregistrer aussi les captures copiées", s.auto_save);
-        item(7, "Copier dès la sélection, sans éditeur", s.quick_copy);
-        item(8, "Lancer au démarrage de Windows", autostart);
-        item(9, "Mises à jour automatiques", s.auto_update);
-        line();
-        if !install::is_installed() {
-            item(10, "Installer sur ce PC", false);
-        }
-        item(11, "Rechercher une mise à jour", false);
-        item(12, &format!("Quitter RustSnap {}", update::VERSION), false);
-        let (x, y) = capture::cursor();
-        // Sans premier plan, le menu ne se ferme pas quand on clique ailleurs.
-        let _ = SetForegroundWindow(hwnd);
-        let n = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, None, hwnd, None).0;
-        let _ = DestroyMenu(menu);
-        n
-    };
+    let main = main_window();
+    let mut items: Vec<Item> = vec![];
+    let mut item = |id: usize, text: &str, checked: bool| items.push((id, text.to_string(), checked));
+    if owner == main {
+        item(1, "Ouvrir RustSnap", false);
+        item(2, "Capturer une zone\tImpr écran", false);
+        item(3, "Capturer l'écran\tCtrl+Impr écran", false);
+    }
+    item(4, "Ouvrir le dossier des captures", false);
+    item(0, "", false);
+    item(5, "Remplacer Impr écran et Win+Maj+S", s.hotkeys);
+    item(6, "Enregistrer automatiquement les captures", s.auto_save);
+    item(7, "Ouvrir la fenêtre après chaque capture", s.open_editor);
+    item(8, "Lancer au démarrage de Windows", autostart);
+    item(9, "Mises à jour automatiques", s.auto_update);
+    item(0, "", false);
+    if !install::is_installed() {
+        item(10, "Installer sur ce PC", false);
+    }
+    item(11, "Rechercher une mise à jour", false);
+    item(12, &format!("Quitter RustSnap {}", update::VERSION), false);
+    let choice = track(owner, at, &items);
     BUSY.store(false, SeqCst);
-    let later = |mode: Mode, ms| unsafe {
-        SetTimer(Some(hwnd), TIMER_CAPTURE + mode as usize, ms, None);
+    let later = |mode: Mode| unsafe {
+        SetTimer(Some(main), TIMER_CAPTURE + mode as usize, MENU_FADE_MS, None);
     };
     match choice {
-        1 => later(Mode::Region, MENU_FADE_MS),
-        2 => later(Mode::Screen, MENU_FADE_MS),
-        3 => later(Mode::Region, 3000),
-        4 => output::reveal(None),
+        1 => report(editor::open_or_focus()),
+        2 => later(Mode::Region),
+        3 => later(Mode::Screen),
+        4 => output::reveal(),
         5 => {
             settings::change(|s| s.hotkeys = !s.hotkeys);
-            apply_hotkeys(hwnd);
+            apply_hotkeys(main);
         }
         6 => settings::change(|s| s.auto_save = !s.auto_save),
-        7 => settings::change(|s| s.quick_copy = !s.quick_copy),
+        7 => settings::change(|s| s.open_editor = !s.open_editor),
         8 => install::set_autostart(!autostart),
         9 => settings::change(|s| s.auto_update = !s.auto_update),
         10 => install_and_restart(),
         11 => check_updates(true),
-        12 => {
-            let _ = unsafe { DestroyWindow(hwnd) };
-        }
+        12 => post(WM_CLOSE, 0, 0),
         _ => {}
     }
 }
@@ -304,6 +398,9 @@ fn on_update(hwnd: HWND, event: update::Event, manual: bool) {
         }
         update::Event::Failed(e) if manual => notify("Mise à jour impossible", &e),
         update::Event::Ready { version, file } => {
+            if manual && editor::any_open() {
+                notify("Mise à jour prête", &format!("La version {version} s'installera à la fermeture de RustSnap."));
+            }
             *PENDING.lock().unwrap() = Some((version, file));
             install_pending(hwnd);
         }
@@ -312,8 +409,8 @@ fn on_update(hwnd: HWND, event: update::Event, manual: bool) {
 }
 
 fn install_pending(hwnd: HWND) {
-    // On n'interrompt jamais une capture : nouvel essai un peu plus tard.
-    if BUSY.load(SeqCst) {
+    // On n'interrompt ni une capture ni une retouche : nouvel essai un peu plus tard.
+    if BUSY.load(SeqCst) || editor::any_open() {
         unsafe { SetTimer(Some(hwnd), TIMER_INSTALL, 15_000, None) };
         return;
     }
@@ -332,16 +429,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     match msg {
         WM_TRAY => match lp.0 as u32 {
             WM_LBUTTONUP => start_capture(Mode::Region),
-            WM_RBUTTONUP => show_menu(hwnd),
-            NIN_BALLOONUSERCLICK => {
-                let file = LAST_FILE.lock().unwrap().clone();
-                if file.is_some() {
-                    output::reveal(file.as_deref());
-                }
-            }
+            WM_RBUTTONUP => show_menu(hwnd, capture::cursor()),
+            NIN_BALLOONUSERCLICK if CLICK_OPENS_LAST.load(SeqCst) => open_last(),
             _ => {}
         },
         WM_CAPTURE | WM_HOTKEY => start_capture(Mode::from(wp.0)),
+        WM_OPEN => report(editor::open_or_focus()),
+        // Les fenêtres ouvertes peuvent proposer d'enregistrer, et donc retenir la fermeture.
+        WM_CLOSE => {
+            if editor::close_all() {
+                let _ = unsafe { DestroyWindow(hwnd) };
+            }
+        }
         WM_UPDATE => {
             let event = unsafe { Box::from_raw(lp.0 as *mut update::Event) };
             on_update(hwnd, *event, wp.0 != 0);
@@ -355,10 +454,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             id => {
                 let _ = unsafe { KillTimer(Some(hwnd), id) };
-                if id == TIMER_INSTALL {
-                    install_pending(hwnd);
-                } else {
-                    start_capture(Mode::from(id - TIMER_CAPTURE));
+                match id {
+                    TIMER_INSTALL => install_pending(hwnd),
+                    TIMER_SNIP => delayed_snip(),
+                    _ => start_capture(Mode::from(id - TIMER_CAPTURE)),
                 }
             }
         },
@@ -400,7 +499,7 @@ fn install_and_restart() {
             }
         }
         Err(e) => {
-            message(&format!("Installation impossible : {e}"), MB_ICONERROR);
+            message(None, &format!("Installation impossible : {e}"), MB_ICONERROR);
         }
     }
 }
@@ -410,7 +509,7 @@ fn main() {
     match arg.as_str() {
         "--uninstall" => {
             let q = "Désinstaller RustSnap ?\n\nVos captures sont conservées.";
-            if message(q, MB_YESNO | MB_ICONQUESTION) == IDYES {
+            if message(None, q, MB_YESNO | MB_ICONQUESTION) == IDYES {
                 replace_running();
                 install::uninstall();
             }
@@ -430,11 +529,11 @@ fn main() {
         }
         _ => {
             if !acquire(0) {
-                // Déjà lancé : ouvrir l'application une seconde fois démarre une capture.
+                // Déjà lancé : l'instance en cours affiche sa fenêtre.
                 if arg != "--background"
                     && let Ok(h) = unsafe { FindWindowW(CLASS, None) }
                 {
-                    let _ = unsafe { PostMessageW(Some(h), WM_CAPTURE, WPARAM(0), LPARAM(0)) };
+                    let _ = unsafe { PostMessageW(Some(h), WM_OPEN, WPARAM(0), LPARAM(0)) };
                 }
                 return;
             }
@@ -443,7 +542,7 @@ fn main() {
                 let q = "Installer RustSnap sur ce PC ?\n\n\
                          Oui : l'installer et le lancer à chaque démarrage de Windows.\n\
                          Non : l'utiliser sans installation.";
-                match message(q, MB_YESNOCANCEL | MB_ICONQUESTION) {
+                match message(None, q, MB_YESNOCANCEL | MB_ICONQUESTION) {
                     IDYES => return install_and_restart(),
                     IDNO => settings::change(|s| s.ask_install = false),
                     _ => return,
@@ -452,12 +551,13 @@ fn main() {
         }
     }
     if let Err(e) = run(&arg) {
-        message(&format!("Démarrage impossible : {}", e.message()), MB_ICONERROR);
+        message(None, &format!("Démarrage impossible : {}", e.message()), MB_ICONERROR);
     }
 }
 
 fn run(arg: &str) -> windows::core::Result<()> {
     gfx::init();
+    follow_dark_mode();
     update::clean();
     if install::is_installed() {
         install::refresh_version();
@@ -492,8 +592,8 @@ fn run(arg: &str) -> windows::core::Result<()> {
         hook::start();
         match arg {
             "--updated" => notify("RustSnap a été mis à jour", &format!("Version {}", update::VERSION)),
-            "--installed" => notify("RustSnap est installé", "Appuyez sur Impr écran pour capturer."),
-            _ => {}
+            "--background" => {}
+            _ => report(editor::open_or_focus()),
         }
         // Une version de développement ne doit pas se remplacer par la version publiée.
         if !cfg!(debug_assertions) {

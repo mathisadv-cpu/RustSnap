@@ -192,11 +192,6 @@ impl Gfx {
             GdipSetClipRectI(self.g, r.x0, r.y0, r.w().max(0), r.h().max(0), CombineModeReplace);
         }
     }
-    pub fn translate(&self, dx: i32, dy: i32) {
-        unsafe {
-            GdipTranslateWorldTransform(self.g, dx as f32, dy as f32, MatrixOrderPrepend);
-        }
-    }
     pub fn flush(&self) {
         unsafe {
             GdipFlush(self.g, FlushIntentionSync);
@@ -231,7 +226,7 @@ impl Gfx {
     pub fn fill_poly(&self, pts: &[(f32, f32)], argb: u32) {
         let pts: Vec<PointF> = pts.iter().map(|p| PointF { X: p.0, Y: p.1 }).collect();
         self.brush(argb, |b| unsafe {
-            GdipFillPolygon(self.g, b, pts.as_ptr(), pts.len() as i32, FillModeAlternate);
+            GdipFillPolygon(self.g, b, pts.as_ptr(), pts.len() as i32, FillModeWinding);
         });
     }
     pub fn fill(&self, r: R, argb: u32) {
@@ -280,11 +275,15 @@ impl Gfx {
             let (name, style) = match font {
                 Font::Ui => (w!("Segoe UI"), 0),
                 Font::Bold => (w!("Segoe UI"), 1),
-                Font::Icons => (w!("Segoe MDL2 Assets"), 0),
+                Font::Icons => (w!("Segoe Fluent Icons"), 0),
             };
             let (mut family, mut handle) = (std::ptr::null_mut(), std::ptr::null_mut());
             if GdipCreateFontFamilyFromName(name, std::ptr::null_mut(), &mut family).0 != 0 {
-                GdipGetGenericFontFamilySansSerif(&mut family);
+                // Windows 10 n'a que l'ancienne police d'icônes, aux mêmes codes.
+                let old = GdipCreateFontFamilyFromName(w!("Segoe MDL2 Assets"), std::ptr::null_mut(), &mut family);
+                if !matches!(font, Font::Icons) || old.0 != 0 {
+                    GdipGetGenericFontFamilySansSerif(&mut family);
+                }
             }
             GdipCreateFont(family, size, style, UnitPixel, &mut handle);
             f(handle);

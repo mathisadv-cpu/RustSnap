@@ -39,6 +39,13 @@ fn set_string(key: PCWSTR, name: PCWSTR, value: &str) {
     }
 }
 
+pub fn read_dword(key: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let (mut v, mut len) = (0u32, 4u32);
+    let data = Some((&raw mut v).cast());
+    let res = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD, None, data, Some(&mut len)) };
+    (res == ERROR_SUCCESS).then_some(v)
+}
+
 pub fn autostart() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN, NAME, RRF_RT_REG_SZ, None, None, None) == ERROR_SUCCESS }
 }

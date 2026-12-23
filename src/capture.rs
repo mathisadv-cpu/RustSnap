@@ -120,11 +120,13 @@ pub fn active_window() -> R {
     {
         return r;
     }
-    current_monitor()
+    current_monitor().rect
 }
 
-pub fn current_monitor() -> R {
+/// Écran sous le curseur.
+pub fn current_monitor() -> Monitor {
     let p = cursor();
-    let all = monitors();
-    all.iter().find(|m| m.rect.contains(p)).unwrap_or(&all[0]).rect
+    let mut all = monitors();
+    let i = all.iter().position(|m| m.rect.contains(p)).unwrap_or(0);
+    all.swap_remove(i)
 }

@@ -28,6 +28,14 @@ pub fn encode_png(img: &Image) -> std::result::Result<Vec<u8>, png::EncodingErro
     Ok(out)
 }
 
+pub fn decode_png(data: &[u8]) -> Option<Image> {
+    let mut r = png::Decoder::new(std::io::Cursor::new(data)).read_info().ok()?;
+    let mut buf = vec![0; r.output_buffer_size()?];
+    let info = r.next_frame(&mut buf).ok()?;
+    let px = buf.as_chunks::<3>().0.iter().map(|c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect();
+    Some(Image { w: info.width as i32, h: info.height as i32, px })
+}
+
 /// CF_DIB : en-tête puis lignes 32 bits de bas en haut.
 fn dib_bytes(img: &Image) -> Vec<u8> {
     let head = BITMAPINFOHEADER {
@@ -156,19 +164,11 @@ pub fn ask_path(owner: HWND) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
 }
 
-/// Ouvre l'explorateur avec le fichier sélectionné, ou le dossier des captures.
-pub fn reveal(file: Option<&Path>) {
+/// Ouvre le dossier des captures dans l'explorateur.
+pub fn reveal() {
+    let dir = folder();
+    let _ = std::fs::create_dir_all(&dir);
     unsafe {
-        if let Some(f) = file.filter(|f| f.exists()) {
-            let pidl = ILCreateFromPathW(&HSTRING::from(f.as_os_str()));
-            if !pidl.is_null() {
-                let _ = SHOpenFolderAndSelectItems(pidl, None, 0);
-                ILFree(Some(pidl));
-                return;
-            }
-        }
-        let dir = folder();
-        let _ = std::fs::create_dir_all(&dir);
         ShellExecuteW(None, w!("open"), &HSTRING::from(dir.as_os_str()), None, None, SW_SHOWNORMAL);
     }
 }
@@ -180,11 +180,8 @@ mod tests {
     #[test]
     fn png_aller_retour() {
         let img = Image { w: 2, h: 2, px: vec![0xFF0000, 0x00FF00, 0x0000FF, 0x123456] };
-        let data = encode_png(&img).unwrap();
-        let mut r = png::Decoder::new(std::io::Cursor::new(data)).read_info().unwrap();
-        let mut buf = vec![0; 12];
-        r.next_frame(&mut buf).unwrap();
-        assert_eq!(buf, [255, 0, 0, 0, 255, 0, 0, 0, 255, 0x12, 0x34, 0x56]);
+        let back = decode_png(&encode_png(&img).unwrap()).unwrap();
+        assert_eq!((back.w, back.h, back.px), (2, 2, img.px));
     }
 
     #[test]
