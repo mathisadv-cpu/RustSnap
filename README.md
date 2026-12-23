@@ -6,9 +6,13 @@ Outil de capture d'écran pour Windows 10 et 11, écrit en Rust. Il prend la pla
 
 ## Installation
 
-Téléchargez [RustSnap.exe](https://github.com/mathisadv-cpu/RustSnap/releases/latest/download/RustSnap.exe), lancez-le et répondez « Oui » pour l'installer. Aucun droit administrateur n'est nécessaire.
+Téléchargez et lancez [RustSnap-Setup.exe](https://github.com/mathisadv-cpu/RustSnap/releases/latest/download/RustSnap-Setup.exe). Aucun droit administrateur n'est nécessaire.
 
-L'exécutable n'est pas signé : au premier lancement, SmartScreen peut afficher un avertissement (« Informations complémentaires », puis « Exécuter quand même »).
+Pour l'utiliser sans l'installer, prenez [RustSnap.exe](https://github.com/mathisadv-cpu/RustSnap/releases/latest/download/RustSnap.exe) et répondez « Non » à la question posée au premier lancement.
+
+La désinstallation se fait depuis « Applications installées » dans les paramètres de Windows. Les captures sont conservées.
+
+Les exécutables ne sont pas signés : au premier lancement, SmartScreen peut afficher un avertissement (« Informations complémentaires », puis « Exécuter quand même »).
 
 ## Raccourcis
 
@@ -44,13 +48,14 @@ RustSnap consulte les releases de ce dépôt au démarrage puis toutes les 6 heu
 ```powershell
 cargo test
 cargo build --release
+ISCC.exe installer\rustsnap.iss   # installateur, avec Inno Setup 6
 ```
 
-Pour publier une version, changez `version` dans `Cargo.toml`, validez, puis poussez le tag correspondant. GitHub Actions compile et publie la release :
+Pour publier une version, changez `version` dans `Cargo.toml`, validez, puis poussez le tag correspondant. GitHub Actions compile l'application et l'installateur, puis publie la release :
 
 ```powershell
-git tag v1.0.1
-git push origin main v1.0.1
+git tag v1.2.0
+git push origin main v1.2.0
 ```
 
 Licence MIT.

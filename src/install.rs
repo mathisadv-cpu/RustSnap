@@ -88,6 +88,10 @@ pub fn uninstall() {
     set_autostart(false);
     let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, UNINSTALL) };
     let _ = std::fs::remove_file(shortcut());
+    // Raccourci facultatif créé par l'installateur.
+    if let Some(desktop) = crate::output::known_folder(&FOLDERID_Desktop) {
+        let _ = std::fs::remove_file(desktop.join("RustSnap.lnk"));
+    }
     let _ = std::fs::remove_file(crate::settings::dir().join("settings.json"));
     let _ = std::fs::remove_dir(crate::settings::dir());
     if is_installed() {

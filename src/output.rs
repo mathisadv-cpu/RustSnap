@@ -13,7 +13,7 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::Dialogs::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, PCWSTR, PWSTR, Result, w};
+use windows::core::{GUID, HSTRING, PCWSTR, PWSTR, Result, w};
 
 pub fn encode_png(img: &Image) -> std::result::Result<Vec<u8>, png::EncodingError> {
     let rgb: Vec<u8> = img.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
@@ -83,15 +83,17 @@ pub fn copy(owner: HWND, img: &Image, png: &[u8]) -> Result<()> {
     }
 }
 
+pub fn known_folder(id: &GUID) -> Option<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0.cast()));
+        s.map(PathBuf::from)
+    }
+}
+
 pub fn folder() -> PathBuf {
-    let pictures = unsafe {
-        SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DEFAULT, None).ok().and_then(|p| {
-            let s = p.to_string().ok();
-            CoTaskMemFree(Some(p.0.cast()));
-            s
-        })
-    };
-    let base = pictures.map(PathBuf::from).unwrap_or_else(|| {
+    let base = known_folder(&FOLDERID_Pictures).unwrap_or_else(|| {
         PathBuf::from(std::env::var_os("USERPROFILE").unwrap_or_default()).join("Pictures")
     });
     base.join("RustSnap")
