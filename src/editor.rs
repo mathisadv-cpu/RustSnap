@@ -1,9 +1,19 @@
-//! Fenêtre principale : nouvelle capture, aperçu et annotations.
+//! Fenêtre principale : nouvelle capture, annotations, vidéos et paramètres.
 //! `Editor` contient la logique, sans dépendre d'une fenêtre ; la partie Win32 est en bas.
 
-use crate::gfx::{Dib, Font, Gfx, Image, Pt, R};
-use crate::overlay::{SNIPS, Snip, chip};
-use crate::shapes::{ACCENT, COLORS, Shape, Tool, constrain};
+use crate::gfx::{Dib, Font, Gfx, Image, Pt, R, text_width};
+use crate::ink::{Ink, draw_selection};
+use crate::ocr::Text;
+use crate::output::{self, Ask};
+use crate::popup::{self, Mark, Palette, Place, item};
+use crate::record::clock;
+use crate::settings::{self, Settings};
+use crate::shapes::{COLORS, Shape, Tool};
+use crate::tools::*;
+use crate::ui::{Bar, Icon, Look, TEXT, Theme, draw_icon, glyph, shade};
+use crate::video::{self, Player, WM_VIDEO_PAINT};
+use crate::{install, system, update};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -13,982 +23,979 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, Result, w};
 
-pub const SHAPE_TOOLS: [(Tool, &str); 4] = [
-    (Tool::Line, "Ligne\tL"),
-    (Tool::Arrow, "Flèche\tF"),
-    (Tool::Rect, "Rectangle\tR"),
-    (Tool::Ellipse, "Ellipse\tE"),
-];
-pub const DELAYS: [u32; 4] = [0, 3, 5, 10];
-const MAX_WIDTH: f32 = 30.0;
+const DELAYS: [u32; 4] = [0, 3, 5, 10];
+const ZOOMS: [f32; 6] = [0.25, 0.5, 1.0, 2.0, 4.0, 8.0];
+/// Largeur sous laquelle les outils passent en bas de la fenêtre.
+const WIDE: f32 = 1040.0;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Cmd {
-    New,
-    Mode,
-    Delay,
-    Tool(Tool),
-    Shapes,
-    Style,
-    Crop,
-    CropOk,
-    CropCancel,
-    Undo,
-    Redo,
-    Copy,
-    Save,
-    More,
-}
-
-/// Réglages de dessin conservés d'une session à l'autre.
-#[derive(Clone, Copy, PartialEq)]
-pub struct Style {
-    pub color: usize,
-    pub marker: usize,
-    pub width: f32,
-}
-
-#[derive(Clone)]
-struct State {
-    shapes: Vec<Shape>,
-    /// Partie de l'image conservée après rognage.
-    view: R,
-}
-
-struct Picture {
-    base: Dib,
-    /// Image et annotations, à l'échelle 1.
-    comp: Dib,
-    state: State,
-    undo: Vec<State>,
-    redo: Vec<State>,
-    /// Tracé en cours ou texte en cours de frappe.
-    live: Option<Shape>,
-    typing: bool,
+pub struct Picture {
+    ink: Ink,
     crop: Option<R>,
-    unsaved: bool,
+    text: Option<Text>,
+    /// `None` : ajustée à la fenêtre.
+    zoom: Option<f32>,
+    pan: (f32, f32),
+    /// Dernière version copiée automatiquement.
+    copied: u32,
 }
 
-impl Picture {
-    fn new(img: &Image) -> Result<Picture> {
-        let mut base = Dib::new(img.w, img.h)?;
-        base.pixels_mut().copy_from_slice(&img.px);
-        let view = base.bounds();
-        let p = Picture {
-            comp: Dib::new(img.w, img.h)?,
-            base,
-            state: State { shapes: vec![], view },
-            undo: vec![],
-            redo: vec![],
-            live: None,
-            typing: false,
-            crop: None,
-            unsaved: false,
-        };
-        p.compose(view);
-        Ok(p)
-    }
-    fn compose(&self, r: R) {
-        let r = r.intersect(&self.base.bounds());
-        if r.is_empty() {
-            return;
-        }
-        self.comp.blit(&self.base, r, (r.x0, r.y0));
-        let g = Gfx::new(self.comp.dc);
-        g.clip(r);
-        for s in self.state.shapes.iter().chain(&self.live) {
-            s.draw(&g, &self.base, r);
-        }
-        g.flush();
-    }
-    fn compose_all(&self) {
-        self.compose(self.base.bounds());
-    }
-    /// À appeler avant toute modification annulable.
-    fn checkpoint(&mut self) {
-        self.undo.push(self.state.clone());
-        self.redo.clear();
-        self.unsaved = true;
-    }
-    fn commit(&mut self) {
-        let typing = std::mem::take(&mut self.typing);
-        if let Some(s) = self.live.take()
-            && !(typing && s.text.trim().is_empty())
-        {
-            self.checkpoint();
-            self.state.shapes.push(s);
-        }
-        self.compose_all();
-    }
-    fn step(&mut self, back: bool) {
-        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        if let Some(s) = from.pop() {
-            to.push(std::mem::replace(&mut self.state, s));
-            self.unsaved = true;
-        }
-        self.compose_all();
-    }
+enum Content {
+    Empty,
+    Picture(Box<Picture>),
+    Video(Box<Player>),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum Drag {
     None,
-    Draw,
-    Erase { started: bool },
-    /// Bords déplacés : 1 gauche, 2 haut, 4 droite, 8 bas ; 0 déplace tout le cadre.
-    Crop { edges: u8, last: Pt },
-    Pan { last: Pt },
-    Slider,
+    Ink,
+    Text,
+    Crop(u8, Pt),
+    Pan(Pt),
+    Seek,
+    CutStart,
+    CutEnd,
 }
 
-struct Theme {
-    bg: u32,
-    bar: u32,
-    hover: u32,
-    line: u32,
-    ink: u32,
-    faint: u32,
-}
-const DARK: Theme = Theme {
-    bg: 0xFF202020,
-    bar: 0xFF2B2B2B,
-    hover: 0xFF3D3D3D,
-    line: 0xFF454545,
-    ink: 0xFFF3F3F3,
-    faint: 0xFF7A7A7A,
-};
-const LIGHT: Theme = Theme {
-    bg: 0xFFEFEFEF,
-    bar: 0xFFFAFAFA,
-    hover: 0xFFE6E6E6,
-    line: 0xFFD6D6D6,
-    ink: 0xFF1B1B1B,
-    faint: 0xFFA0A0A0,
-};
-
-/// Rapport entre l'image et la fenêtre : `client = origine + (image - vue) * z`.
+/// Correspondance entre l'image et la fenêtre.
 struct Map {
-    z: f32,
-    ox: f32,
-    oy: f32,
     view: R,
+    x: f32,
+    y: f32,
+    z: f32,
 }
+
 impl Map {
     fn to_image(&self, p: Pt) -> Pt {
-        (
-            self.view.x0 + ((p.0 as f32 - self.ox) / self.z).floor() as i32,
-            self.view.y0 + ((p.1 as f32 - self.oy) / self.z).floor() as i32,
-        )
+        let f = |v: i32, o: f32| ((v as f32 - o) / self.z).floor() as i32;
+        (f(p.0, self.x) + self.view.x0, f(p.1, self.y) + self.view.y0)
     }
     fn to_client(&self, p: Pt) -> (f32, f32) {
-        ((p.0 - self.view.x0) as f32 * self.z + self.ox, (p.1 - self.view.y0) as f32 * self.z + self.oy)
+        let f = |v: i32, o: f32| (v as f32 + 0.5) * self.z + o;
+        (f(p.0 - self.view.x0, self.x), f(p.1 - self.view.y0, self.y))
     }
     fn rect(&self, r: R) -> R {
-        let (a, b) = (self.to_client((r.x0, r.y0)), self.to_client((r.x1, r.y1)));
-        R::new(a.0.round() as i32, a.1.round() as i32, b.0.round() as i32, b.1.round() as i32)
+        let f = |v: i32, o: f32| (v as f32 * self.z + o).round() as i32;
+        let v = &self.view;
+        R::new(f(r.x0 - v.x0, self.x), f(r.y0 - v.y0, self.y), f(r.x1 - v.x0, self.x), f(r.y1 - v.y0, self.y))
     }
 }
 
 pub struct Editor {
     back: Dib,
     scale: f32,
-    dark: bool,
-    pic: Option<Picture>,
-    tool: Option<Tool>,
-    shape: Tool,
-    pub style: Style,
-    pub snip: Snip,
-    pub delay: u32,
-    /// `None` : ajusté à la fenêtre.
-    zoom: Option<f32>,
-    /// Décalage de l'image par rapport au centre, en pixels de la fenêtre.
-    pan: (f32, f32),
+    theme: Theme,
+    video_mode: bool,
+    snip: Snip,
+    delay: u32,
+    content: Content,
+    kit: Kit,
+    settings: bool,
+    scroll: i32,
     drag: Drag,
     mouse: Pt,
     hover: Option<Cmd>,
-    flyout: bool,
-    status: Option<&'static str>,
-    high_surrogate: u16,
+    status: Option<String>,
+}
+
+// ---- Paramètres ----
+
+#[derive(Clone, Copy, PartialEq)]
+enum Opt {
+    AutoCopy,
+    AutoSave,
+    AskSave,
+    MultiWindow,
+    Border,
+    VideoCopy,
+    VideoSave,
+    VideoAsk,
+    Mic,
+    SystemAudio,
+    Hotkeys,
+    AutoUpdate,
+    Autostart,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Do {
+    Folder,
+    OpenFolder,
+    VideoFolder,
+    OpenVideoFolder,
+    BorderStyle,
+    Theme,
+    CheckUpdate,
+    Install,
+    Site,
+}
+
+enum Row {
+    Title(&'static str),
+    Toggle(Icon, &'static str, &'static str, Opt),
+    Button(Icon, String, String, &'static str, Do),
+    /// Bouton rattaché à la ligne précédente.
+    Extra(String, String, &'static str, Do),
+    Note(String),
+}
+
+fn option(s: &Settings, o: Opt) -> bool {
+    match o {
+        Opt::AutoCopy => s.auto_copy,
+        Opt::AutoSave => s.auto_save,
+        Opt::AskSave => s.ask_save,
+        Opt::MultiWindow => s.multi_window,
+        Opt::Border => s.border,
+        Opt::VideoCopy => s.video_auto_copy,
+        Opt::VideoSave => s.video_auto_save,
+        Opt::VideoAsk => s.video_ask_save,
+        Opt::Mic => s.mic,
+        Opt::SystemAudio => s.system_audio,
+        Opt::Hotkeys => s.hotkeys,
+        Opt::AutoUpdate => s.auto_update,
+        Opt::Autostart => install::autostart(),
+    }
+}
+
+fn toggle(o: Opt) {
+    if o == Opt::Autostart {
+        return install::set_autostart(!install::autostart());
+    }
+    settings::change(|s| {
+        let v = match o {
+            Opt::AutoCopy => &mut s.auto_copy,
+            Opt::AutoSave => &mut s.auto_save,
+            Opt::AskSave => &mut s.ask_save,
+            Opt::MultiWindow => &mut s.multi_window,
+            Opt::Border => &mut s.border,
+            Opt::VideoCopy => &mut s.video_auto_copy,
+            Opt::VideoSave => &mut s.video_auto_save,
+            Opt::VideoAsk => &mut s.video_ask_save,
+            Opt::Mic => &mut s.mic,
+            Opt::SystemAudio => &mut s.system_audio,
+            Opt::Hotkeys => &mut s.hotkeys,
+            Opt::AutoUpdate | Opt::Autostart => &mut s.auto_update,
+        };
+        *v = !*v;
+    });
+}
+
+fn rows() -> Vec<Row> {
+    let set = settings::get();
+    let path = |p: PathBuf| p.display().to_string();
+    let theme = ["Utiliser le paramètre système", "Clair", "Sombre"][set.theme.min(2) as usize];
+    let mut out = vec![
+        Row::Title("Prise de capture"),
+        Row::Toggle(glyph::COPY, "Modifications copiées automatiquement", "Les modifications sont copiées dans le Presse-papiers", Opt::AutoCopy),
+        Row::Toggle(glyph::SAVE, "Enregistrer automatiquement les captures d'écran originales", "Chaque capture est enregistrée dans le dossier ci-dessous", Opt::AutoSave),
+        Row::Extra("Dossier des captures d'écran".into(), path(output::folder()), "Modifier", Do::Folder),
+        Row::Extra(String::new(), String::new(), "Ouvrir le dossier", Do::OpenFolder),
+        Row::Toggle(Icon::Glyph("\u{E9CE}"), "Demander d'enregistrer les captures d'écran modifiées", "Avant de fermer une capture modifiée", Opt::AskSave),
+        Row::Toggle(Icon::Glyph("\u{E78B}"), "Plusieurs fenêtres", "Ouvrir chaque capture d'écran dans une nouvelle fenêtre", Opt::MultiWindow),
+        Row::Toggle(Icon::Rect, "Ajouter une bordure à chaque capture d'écran", "", Opt::Border),
+    ];
+    if set.border {
+        out.push(Row::Extra("Couleur et épaisseur".into(), format!("{} px", set.border_width), "Modifier", Do::BorderStyle));
+    }
+    out.extend([
+        Row::Title("Enregistrement d'écran"),
+        Row::Toggle(glyph::COPY, "Enregistrements copiés automatiquement", "Le fichier vidéo est copié dans le Presse-papiers", Opt::VideoCopy),
+        Row::Toggle(glyph::SAVE, "Enregistrer automatiquement les enregistrements d'écran originaux", "Chaque vidéo est enregistrée dans le dossier ci-dessous", Opt::VideoSave),
+        Row::Extra("Dossier des enregistrements d'écran".into(), path(output::video_folder()), "Modifier", Do::VideoFolder),
+        Row::Extra(String::new(), String::new(), "Ouvrir le dossier", Do::OpenVideoFolder),
+        Row::Toggle(Icon::Glyph("\u{E9CE}"), "Demander d'enregistrer les enregistrements d'écran modifiés", "Avant de fermer une vidéo modifiée", Opt::VideoAsk),
+        Row::Toggle(glyph::MIC, "Inclure l'entrée du microphone par défaut", "", Opt::Mic),
+        Row::Toggle(glyph::SPEAKER, "Inclure l'audio système par défaut", "", Opt::SystemAudio),
+        Row::Title("Raccourcis"),
+        Row::Toggle(Icon::Glyph("\u{E765}"), "Utiliser les raccourcis de Windows avec RustSnap", "Impr écran, Win + Maj + S, Win + Maj + R et Win + Maj + T", Opt::Hotkeys),
+        Row::Title("Apparence"),
+        Row::Button(Icon::Glyph("\u{E790}"), "Thème d'application".into(), theme.into(), "Modifier", Do::Theme),
+        Row::Title("À propos"),
+        Row::Toggle(Icon::Glyph("\u{E895}"), "Mises à jour automatiques", "Installées en arrière-plan", Opt::AutoUpdate),
+        Row::Button(Icon::Glyph("\u{E946}"), format!("RustSnap {}", update::VERSION), String::new(), "Rechercher une mise à jour", Do::CheckUpdate),
+    ]);
+    if install::is_installed() {
+        out.push(Row::Toggle(Icon::Glyph("\u{E7E8}"), "Lancer au démarrage de Windows", "", Opt::Autostart));
+    } else {
+        out.push(Row::Button(Icon::Glyph("\u{E896}"), "Installer RustSnap sur ce PC".into(), String::new(), "Installer", Do::Install));
+    }
+    out.push(Row::Button(Icon::Glyph("\u{E774}"), "Code source et versions".into(), "Licence MIT".into(), "Ouvrir la page", Do::Site));
+    out.push(Row::Note("RustSnap est un projet indépendant, sans lien avec Microsoft.".into()));
+    out
 }
 
 impl Editor {
-    pub fn new(size: Pt, scale: f32, dark: bool, style: Style, snip: Snip, delay: u32) -> Result<Editor> {
+    pub fn new(size: Pt, scale: f32) -> Result<Editor> {
+        let set = settings::get();
         Ok(Editor {
             back: Dib::new(size.0.max(1), size.1.max(1))?,
             scale,
-            dark,
-            pic: None,
-            tool: None,
-            shape: Tool::Arrow,
-            style: Style {
-                color: style.color.min(COLORS.len() - 1),
-                marker: style.marker.min(COLORS.len() - 1),
-                width: style.width.clamp(1.0, MAX_WIDTH),
-            },
-            snip,
-            delay,
-            zoom: None,
-            pan: (0.0, 0.0),
+            theme: Theme::current(),
+            video_mode: false,
+            snip: Snip::from_index(set.mode),
+            delay: set.delay,
+            content: Content::Empty,
+            kit: Kit::new(),
+            settings: false,
+            scroll: 0,
             drag: Drag::None,
             mouse: (-1, -1),
             hover: None,
-            flyout: false,
             status: None,
-            high_surrogate: 0,
         })
     }
-
     pub fn set_image(&mut self, img: &Image) -> Result<()> {
-        self.pic = Some(Picture::new(img)?);
-        (self.zoom, self.pan, self.drag) = (None, (0.0, 0.0), Drag::None);
+        let ink = Ink::from_image(img)?;
+        self.content =
+            Content::Picture(Box::new(Picture { ink, crop: None, text: None, zoom: None, pan: (0.0, 0.0), copied: 0 }));
+        self.settings = false;
+        self.video_mode = false;
+        self.drag = Drag::None;
         Ok(())
     }
-
-    fn unsaved(&self) -> bool {
-        self.pic.as_ref().is_some_and(|p| p.unsaved || p.typing)
+    fn pic(&mut self) -> Option<&mut Picture> {
+        if let Content::Picture(p) = &mut self.content { Some(p) } else { None }
     }
-
-    /// Image finale, telle qu'affichée.
-    pub fn flatten(&mut self) -> Option<Image> {
-        let p = self.pic.as_mut()?;
-        if p.live.is_some() {
-            p.commit();
+    fn pic_ref(&self) -> Option<&Picture> {
+        if let Content::Picture(p) = &self.content { Some(p) } else { None }
+    }
+    fn player(&self) -> Option<&Player> {
+        if let Content::Video(p) = &self.content { Some(p) } else { None }
+    }
+    fn unsaved(&self) -> bool {
+        match &self.content {
+            Content::Empty => false,
+            Content::Picture(p) => p.ink.unsaved,
+            Content::Video(p) => p.unsaved,
         }
-        let v = p.state.view;
-        let out = Dib::new(v.w(), v.h()).ok()?;
-        out.blit(&p.comp, v, (0, 0));
-        Some(out.to_image())
+    }
+    pub fn flatten(&mut self) -> Option<Image> {
+        let p = self.pic()?;
+        p.ink.extract(p.ink.view()).ok()
     }
 
     // ---- Disposition ----
 
     fn u(&self, v: f32) -> i32 {
-        (v * self.scale) as i32
+        (v * self.scale).round() as i32
     }
-    fn theme(&self) -> &'static Theme {
-        if self.dark { &DARK } else { &LIGHT }
+    fn wide(&self) -> bool {
+        self.back.w as f32 >= WIDE * self.scale
     }
-
-    /// Boutons visibles et hauteur totale des barres.
-    fn layout(&self) -> (Vec<(Cmd, R)>, i32) {
-        let width = self.back.w as f32 / self.scale;
-        let mut out = vec![];
-        let mut row = |mut x: f32, y: f32, items: &[(Cmd, f32)]| {
-            for (c, w) in items {
-                out.push((*c, R::new(self.u(x), self.u(y + 5.0), self.u(x + w), self.u(y + 43.0))));
-                x += w + 2.0;
+    fn center_bar(&self, y: f32) -> Option<Bar<Cmd>> {
+        let s = self.scale;
+        let mut b = Bar::new(0.0, y, s);
+        match &self.content {
+            Content::Empty => return None,
+            Content::Picture(p) => {
+                self.kit.buttons(&mut b);
+                b.sep();
+                b.icon(Cmd::Crop, glyph::CROP, "Rogner l'image");
+                b.icon(Cmd::Scan, Icon::TextScan, "Analyser le texte").on = p.text.is_some();
+                b.sep();
+                b.icon(Cmd::Undo, glyph::UNDO, "Annuler (Ctrl+Z)").enabled = p.ink.can_undo();
+                b.icon(Cmd::Redo, glyph::REDO, "Rétablir (Ctrl+Y)").enabled = p.ink.can_redo();
             }
-            x
-        };
-        let left = row(8.0, 0.0, &[(Cmd::New, 108.0), (Cmd::Mode, 56.0), (Cmd::Delay, 62.0)]);
-        let Some(pic) = &self.pic else {
-            row(width - 48.0, 0.0, &[(Cmd::More, 40.0)]);
-            return (out, self.u(48.0));
-        };
-        let right = width - 8.0 - 3.0 * 42.0;
-        row(right, 0.0, &[(Cmd::Copy, 40.0), (Cmd::Save, 40.0), (Cmd::More, 40.0)]);
-        let tools: Vec<(Cmd, f32)> = if pic.crop.is_some() {
-            vec![(Cmd::CropOk, 112.0), (Cmd::CropCancel, 112.0)]
-        } else {
-            [
-                Cmd::Tool(Tool::Pen),
-                Cmd::Tool(Tool::Marker),
-                Cmd::Tool(Tool::Eraser),
-                Cmd::Shapes,
-                Cmd::Tool(Tool::Text),
-                Cmd::Tool(Tool::Step),
-                Cmd::Tool(Tool::Pixelate),
-                Cmd::Style,
-                Cmd::Crop,
-                Cmd::Undo,
-                Cmd::Redo,
-            ]
-            .map(|c| (c, if c == Cmd::Shapes { 54.0 } else { 38.0 }))
-            .to_vec()
-        };
-        let total: f32 = tools.iter().map(|t| t.1 + 2.0).sum();
-        let center = (width - total) / 2.0;
-        // Fenêtre étroite : les outils passent sur une seconde ligne.
-        if left + 8.0 + total <= right {
-            row(center.clamp(left + 8.0, right - total), 0.0, &tools);
-            (out, self.u(48.0))
-        } else {
-            row(center.max(4.0), 44.0, &tools);
-            (out, self.u(92.0))
+            Content::Video(_) => _ = b.label(Cmd::Trim, Some(glyph::TRIM), "Découper", false, "Découper la vidéo"),
         }
+        b.shift((((self.back.w as f32 - b.end()) / 2.0) + 17.0 * s) as i32, 0);
+        Some(b)
     }
 
-    fn button(&self, c: Cmd) -> Option<R> {
-        self.layout().0.into_iter().find(|b| b.0 == c).map(|b| b.1)
-    }
-    fn hit(&self, p: Pt) -> Option<Cmd> {
-        self.layout().0.into_iter().find(|b| b.1.contains(p)).map(|b| b.0)
-    }
+    /// Barres de boutons, celles du dessus en dernier.
+    fn bars(&self) -> Vec<Bar<Cmd>> {
+        let (s, w) = (self.scale, self.back.w as f32);
+        let bounds = self.back.bounds();
+        if self.settings {
+            let mut b = Bar::new(8.0 * s, 8.0 * s, s);
+            b.icon(Cmd::Back, glyph::BACK, "Précédent");
+            return vec![b];
+        }
+        let cropping = self.pic_ref().is_some_and(|p| p.crop.is_some());
+        if cropping || self.player().is_some_and(|p| p.cut.is_some()) {
+            let mut b = Bar::new(0.0, 8.0 * s, s);
+            b.label(Cmd::Apply, Some(glyph::CHECK), "Appliquer", false, "Appliquer (Entrée)");
+            b.label(Cmd::Dismiss, Some(glyph::CLOSE), "Annuler", false, "Annuler (Échap)");
+            b.shift(((w - b.end()) / 2.0) as i32, 0);
+            let mut out = vec![b];
+            if cropping {
+                let mut z = Bar::new(w - 60.0 * s, 8.0 * s, s);
+                z.dropdown(Cmd::Zoom, glyph::ZOOM, "Zoom");
+                out.push(z);
+            }
+            return out;
+        }
 
-    /// Panneau, pastilles de couleur, piste du curseur d'épaisseur.
-    fn flyout_rects(&self) -> Option<(R, Vec<R>, R)> {
-        let b = self.button(Cmd::Style).filter(|_| self.flyout)?;
-        let (w, h) = (self.u(250.0), self.u(104.0));
-        let panel = R::xywh((b.x0 + b.x1 - w) / 2, b.y1 + self.u(8.0), w, h).shifted_into(&self.back.bounds());
-        let dots = (0..COLORS.len() as i32)
-            .map(|i| R::xywh(panel.x0 + self.u(13.0) + i * self.u(32.0), panel.y0 + self.u(12.0), self.u(32.0), self.u(32.0)))
-            .collect();
-        let track = R::new(panel.x0 + self.u(20.0), panel.y0 + self.u(60.0), panel.x1 - self.u(56.0), panel.y0 + self.u(88.0));
-        Some((panel, dots, track))
+        let mut left = Bar::new(16.0 * s, 8.0 * s, s);
+        left.label(Cmd::New, Some(glyph::ADD), "Nouveau", false, "Nouvelle capture (Ctrl+N)").look = Look::Filled;
+        // Même largeur que l'original, quelle que soit la police.
+        left.btns[0].r.x1 = self.u(120.0);
+        left.x = 136.0 * s;
+        left.segments((Cmd::Photo, glyph::CAMERA, "Capture"), (Cmd::Video, glyph::VIDEO, "Enregistrer"), self.video_mode);
+        left.dropdown(Cmd::Mode, SNIPS[self.snip.index()].1, "Zone de capture");
+        let delay = left.dropdown(Cmd::Delay, Icon::Timer(self.delay), "Retarder la capture");
+        delay.enabled = !self.video_mode;
+        if matches!(self.content, Content::Empty) {
+            left.sep();
+            left.icon(Cmd::TextMode, Icon::TextScan, "Extracteur de texte (Win + Maj + T)");
+        }
+
+        let mut right = Bar::new(0.0, 8.0 * s, s);
+        match &self.content {
+            Content::Empty => {}
+            Content::Picture(_) => {
+                if self.wide() {
+                    right.label(Cmd::Paint, Some(glyph::PAINT), "Éditer dans Paint", false, "Ouvrir l'image dans Paint");
+                }
+                right.icon(Cmd::Save, glyph::SAVE, "Enregistrer sous (Ctrl+S)");
+                right.icon(Cmd::Copy, glyph::COPY, "Copier (Ctrl+C)");
+                right.icon(Cmd::Share, glyph::SHARE, "Partager");
+                right.sep();
+            }
+            Content::Video(_) => {
+                right.icon(Cmd::Save, glyph::SAVE, "Enregistrer sous (Ctrl+S)");
+                right.icon(Cmd::Copy, glyph::COPY, "Copier (Ctrl+C)");
+                right.icon(Cmd::Share, glyph::SHARE, "Partager");
+                right.sep();
+            }
+        }
+        right.icon(Cmd::More, glyph::MORE, "Afficher plus");
+        right.shift((w - 8.0 * s - right.end()) as i32, 0);
+        left.merge(right);
+        let mut out = vec![left];
+
+        let tools_y = if self.wide() { 8.0 * s } else { self.back.h as f32 - 40.0 * s };
+        out.extend(self.center_bar(tools_y));
+        let canvas = self.canvas();
+        let below = canvas.y0 as f32 + 16.0 * s;
+        if let Some(p) = self.pic_ref() {
+            let mid = w / 2.0;
+            if p.text.is_some() {
+                let mut b = Bar::new(0.0, below, s);
+                let some = p.text.as_ref().is_some_and(|t| !t.words.is_empty());
+                b.label(Cmd::CopyAll, Some(glyph::COPY), "Copier tout le texte", false, "").enabled = some;
+                b.label(Cmd::CopyTable, Some(glyph::TABLE), "Copier en tant que table", false, "").enabled = some;
+                b.sep();
+                let redact = b.label(Cmd::Redact, Some(glyph::REDACT), "Suppression rapide", false, "Masquer les informations sensibles");
+                redact.enabled = some;
+                b.gap(-8.0);
+                b.icon(Cmd::RedactMenu, glyph::CHEVRON, "Informations à masquer");
+                b.float(mid, &bounds);
+                out.push(b);
+            } else if self.kit.shapes {
+                let mut b = self.kit.shapes_bar(below, s);
+                b.float(mid, &bounds);
+                out.push(b);
+            }
+            let mut t = Bar::new(w - 50.0 * s, canvas.y1 as f32 - 50.0 * s, s);
+            t.icon(Cmd::Touch, glyph::TOUCH, "Écriture tactile").on = settings::get().touch_ink;
+            t.float(w - 34.0 * s, &canvas);
+            out.push(t);
+        }
+        out
     }
 
     fn canvas(&self) -> R {
-        R::new(0, self.layout().1, self.back.w, self.back.h)
+        let (w, h) = (self.back.w, self.back.h);
+        let bottom = match &self.content {
+            Content::Picture(p) if !self.wide() && p.crop.is_none() => 48.0,
+            Content::Video(p) if !self.wide() && p.cut.is_none() => 104.0,
+            Content::Video(_) => 56.0,
+            _ => 0.0,
+        };
+        R::new(0, self.u(48.0), w, (h - self.u(bottom)).max(self.u(48.0) + 1))
+    }
+    /// Curseur de lecture : la piste, puis la ligne entière.
+    fn timeline(&self) -> (R, R) {
+        let c = self.canvas();
+        let row = R::new(0, c.y1, c.x1, c.y1 + self.u(56.0));
+        (R::new(row.x0 + self.u(130.0), row.y0 + self.u(12.0), row.x1 - self.u(90.0), row.y1 - self.u(12.0)), row)
+    }
+    fn play_button(&self) -> R {
+        let (_, row) = self.timeline();
+        R::xywh(self.u(16.0), row.y0 + self.u(12.0), self.u(32.0), self.u(32.0))
+    }
+    fn hit(&self, p: Pt) -> Option<Cmd> {
+        if let Some(c) = self.bars().iter().rev().find_map(|b| b.hit(p)) {
+            return Some(c);
+        }
+        if self.settings && p.1 >= self.u(48.0) {
+            return self.row_layout().0.iter().find(|r| r.3.is_some_and(|b| b.contains(p))).map(|r| Cmd::Row(r.0));
+        }
+        if self.player().is_some() && self.play_button().contains(p) && !self.settings {
+            return Some(Cmd::Play);
+        }
+        None
+    }
+    fn over_bar(&self, p: Pt) -> bool {
+        p.1 < self.u(48.0) || self.bars().iter().any(|b| b.panel.is_some_and(|r| r.contains(p)))
+    }
+    fn button(&self, c: Cmd) -> Option<R> {
+        if let Cmd::Row(i) = c {
+            return self.row_layout().0.iter().find(|r| r.0 == i).and_then(|r| r.3);
+        }
+        self.bars().iter().rev().find_map(|b| b.find(c).map(|b| b.r))
     }
 
     fn map(&self) -> Option<Map> {
-        let pic = self.pic.as_ref()?;
-        // Pendant le rognage, on revoit toute l'image.
-        let view = if pic.crop.is_some() { pic.base.bounds() } else { pic.state.view };
-        let c = self.canvas();
-        let m = self.u(16.0) * 2;
-        let (cw, ch) = ((c.w() - m).max(1) as f32, (c.h() - m).max(1) as f32);
-        let fit = (cw / view.w() as f32).min(ch / view.h() as f32).min(1.0);
-        let z = self.zoom.unwrap_or(fit);
+        let p = self.pic_ref()?;
+        let (view, c) = (if p.crop.is_some() { p.ink.base.bounds() } else { p.ink.view() }, self.canvas());
+        // Marge autour de l'image ajustée.
+        let m = 2.0 * 16.0 * self.scale;
+        let (cw, ch) = (c.w() as f32, c.h() as f32);
+        let fit = ((cw - m) / view.w() as f32).min((ch - m) / view.h() as f32).clamp(0.02, 1.0);
+        let z = p.zoom.unwrap_or(fit);
         let (w, h) = (view.w() as f32 * z, view.h() as f32 * z);
-        let (px, py) = (((w - cw) / 2.0).max(0.0), ((h - ch) / 2.0).max(0.0));
-        let ox = c.x0 as f32 + (c.w() as f32 - w) / 2.0 + self.pan.0.clamp(-px, px);
-        let oy = c.y0 as f32 + (c.h() as f32 - h) / 2.0 + self.pan.1.clamp(-py, py);
-        Some(Map { z, ox: ox.round(), oy: oy.round(), view })
+        let place = |size: f32, room: f32, pan: f32| {
+            let over = ((size - room) / 2.0 + m / 2.0).max(0.0);
+            (room - size) / 2.0 + if size > room { pan.clamp(-over, over) } else { 0.0 }
+        };
+        let (x, y) = (c.x0 as f32 + place(w, cw, p.pan.0), c.y0 as f32 + place(h, ch, p.pan.1));
+        Some(Map { view, x: x.round(), y: y.round(), z })
     }
-
-    fn zoom_at(&mut self, up: bool) {
-        let Some(m) = self.map() else { return };
-        let z = (m.z * if up { 1.25 } else { 0.8 }).clamp(0.05, 16.0);
-        // Le point sous le curseur reste sous le curseur.
-        let (mx, my) = (self.mouse.0 as f32, self.mouse.1 as f32);
-        let k = z / m.z;
-        let c = self.canvas();
-        let ox = mx - (mx - m.ox) * k;
-        let oy = my - (my - m.oy) * k;
-        self.zoom = Some(z);
-        self.pan = (
-            ox - (c.x0 as f32 + (c.w() as f32 - m.view.w() as f32 * z) / 2.0),
-            oy - (c.y0 as f32 + (c.h() as f32 - m.view.h() as f32 * z) / 2.0),
-        );
-        self.clamp_pan();
-    }
-    /// Mémorise le décalage réellement affiché, pour que le défilement reste réactif aux bords.
-    fn clamp_pan(&mut self) {
-        let Some(m) = self.map() else { return };
-        let c = self.canvas();
-        self.pan = (
-            m.ox - (c.x0 as f32 + (c.w() as f32 - m.view.w() as f32 * m.z) / 2.0),
-            m.oy - (c.y0 as f32 + (c.h() as f32 - m.view.h() as f32 * m.z) / 2.0),
-        );
-    }
-
-    // ---- Commandes ----
-
-    pub fn set_tool(&mut self, t: Tool) {
-        self.commit();
-        if SHAPE_TOOLS.iter().any(|s| s.0 == t) {
-            self.shape = t;
-        }
-        self.tool = Some(t);
-    }
-    fn commit(&mut self) {
-        if let Some(p) = &mut self.pic
-            && p.live.is_some()
-        {
-            p.commit();
+    /// Change le zoom en gardant le point `at` sous le curseur.
+    fn zoom_to(&mut self, z: f32, at: Pt) {
+        let (Some(old), c) = (self.map(), self.canvas()) else { return };
+        let z = z.clamp(0.1, 8.0);
+        let pan = |at: i32, o: f32, size: i32, c0: i32, c1: i32| {
+            let point = (at as f32 - o) / old.z;
+            at as f32 - point * z + size as f32 * z / 2.0 - (c0 + c1) as f32 / 2.0
+        };
+        let to = (pan(at.0, old.x, old.view.w(), c.x0, c.x1), pan(at.1, old.y, old.view.h(), c.y0, c.y1));
+        if let Some(p) = self.pic() {
+            (p.zoom, p.pan) = (Some(z), to);
         }
     }
-    fn color_index(&mut self) -> &mut usize {
-        if self.tool == Some(Tool::Marker) { &mut self.style.marker } else { &mut self.style.color }
-    }
-    fn color(&self) -> u32 {
-        COLORS[if self.tool == Some(Tool::Marker) { self.style.marker } else { self.style.color }]
-    }
-
-    /// Exécute une commande interne, ou la renvoie si elle concerne la fenêtre.
-    fn run(&mut self, c: Cmd) -> Option<Cmd> {
-        self.commit();
-        let flyout = std::mem::take(&mut self.flyout);
-        let enabled = self.pic.is_some();
-        match c {
-            Cmd::New | Cmd::Mode | Cmd::Delay | Cmd::More => return Some(c),
-            _ if !enabled => {}
-            Cmd::Copy | Cmd::Save | Cmd::Shapes => return Some(c),
-            // Un second clic sur l'outil ouvre ses réglages, comme dans l'Outil Capture.
-            Cmd::Tool(t) if self.tool == Some(t) => self.flyout = !flyout && t != Tool::Eraser,
-            Cmd::Tool(t) => self.set_tool(t),
-            Cmd::Style => self.flyout = !flyout,
-            Cmd::Undo | Cmd::Redo => self.pic.as_mut().unwrap().step(c == Cmd::Undo),
-            Cmd::Crop => {
-                let p = self.pic.as_mut().unwrap();
-                p.crop = Some(p.state.view);
-                (self.zoom, self.pan) = (None, (0.0, 0.0));
-            }
-            Cmd::CropOk | Cmd::CropCancel => {
-                let p = self.pic.as_mut().unwrap();
-                if let Some(r) = p.crop.take()
-                    && c == Cmd::CropOk
-                    && r != p.state.view
-                {
-                    p.checkpoint();
-                    p.state.view = r;
-                }
-                (self.zoom, self.pan) = (None, (0.0, 0.0));
-            }
+    fn pan(&mut self, dx: f32, dy: f32) {
+        // On repart de la position réelle, déjà bornée.
+        let (Some(m), c) = (self.map(), self.canvas()) else { return };
+        let real = |o: f32, size: i32, c0: i32, c1: i32| o + size as f32 * m.z / 2.0 - (c0 + c1) as f32 / 2.0;
+        let at = (real(m.x, m.view.w(), c.x0, c.x1) + dx, real(m.y, m.view.h(), c.y0, c.y1) + dy);
+        if let Some(p) = self.pic() {
+            p.pan = at;
         }
-        self.hover = self.hit(self.mouse);
-        None
     }
 
     // ---- Souris et clavier ----
 
-    fn crop_edges(&self, p: Pt) -> Option<u8> {
-        let r = self.map()?.rect(self.pic.as_ref()?.crop?);
-        let t = self.u(10.0);
-        if !r.inflate(t).contains(p) {
-            return None;
-        }
-        let x = if (p.0 - r.x0).abs() <= t { 1 } else if (p.0 - r.x1).abs() <= t { 4 } else { 0 };
-        let y = if (p.1 - r.y0).abs() <= t { 2 } else if (p.1 - r.y1).abs() <= t { 8 } else { 0 };
-        Some(x | y)
-    }
-
-    fn slide(&mut self, x: i32) {
-        if let Some((_, _, t)) = self.flyout_rects() {
-            let v = (x - t.x0) as f32 / t.w() as f32 * (MAX_WIDTH - 1.0) + 1.0;
-            self.style.width = v.round().clamp(1.0, MAX_WIDTH);
-        }
-    }
-
-    fn mouse_down(&mut self, p: Pt) -> Option<Cmd> {
+    /// Renvoie une commande à exécuter hors de l'état.
+    fn mouse_down(&mut self, p: Pt, touch: bool) -> Option<Cmd> {
         self.mouse = p;
-        self.status = None;
-        if let Some((panel, dots, track)) = self.flyout_rects() {
-            if panel.contains(p) {
-                if let Some(i) = dots.iter().position(|d| d.contains(p)) {
-                    *self.color_index() = i;
-                } else if track.inflate(self.u(6.0)).contains(p) {
-                    self.drag = Drag::Slider;
-                    self.slide(p.0);
-                }
-                return None;
-            }
-            // Un clic ailleurs ferme seulement le panneau.
-            if self.hit(p).is_none() {
-                self.flyout = false;
-                return None;
-            }
-        }
         if let Some(c) = self.hit(p) {
             return self.run(c);
         }
-        if !self.canvas().contains(p) {
+        if self.settings || self.over_bar(p) {
             return None;
         }
-        self.commit();
-        let m = self.map()?;
-        let ip = m.to_image(p);
-        if self.pic.as_ref()?.crop.is_some() {
-            if let Some(edges) = self.crop_edges(p) {
-                self.drag = Drag::Crop { edges, last: ip };
+        if let Content::Video(v) = &self.content {
+            let (track, _) = self.timeline();
+            if track.inflate(self.u(10.0)).contains(p) {
+                self.drag = match v.cut {
+                    None => Drag::Seek,
+                    Some((a, b)) => {
+                        let (xa, xb) = (self.time_x(a), self.time_x(b));
+                        if (p.0 - xa).abs() <= (p.0 - xb).abs() { Drag::CutStart } else { Drag::CutEnd }
+                    }
+                };
+                self.scrub(p.0);
+            } else if self.canvas().contains(p) {
+                v.toggle();
             }
             return None;
         }
-        let Some(tool) = self.tool else {
-            self.drag = Drag::Pan { last: p };
-            return None;
+        let m = self.map().filter(|_| self.canvas().contains(p))?;
+        let (q, reach) = (m.to_image(p), 6.0 * self.scale / m.z);
+        let (tol, style, tool) = ((10.0 * self.scale) as i32, self.kit.style, self.kit.tool);
+        let touch_ink = settings::get().touch_ink;
+        let pic = self.pic()?;
+        self.drag = if let Some(crop) = pic.crop {
+            edges_at(m.rect(crop), p, tol).map_or(Drag::Pan(p), |e| Drag::Crop(e, q))
+        } else if let Some(t) = &mut pic.text {
+            if t.press(q) { Drag::Text } else { Drag::None }
+        } else if touch && !touch_ink {
+            Drag::Pan(p)
+        } else if m.view.contains(q) && pic.ink.press(q, tool, &style, reach) {
+            Drag::Ink
+        } else {
+            Drag::Pan(p)
         };
-        if !m.view.contains(ip) {
-            return None;
-        }
-        if tool == Tool::Eraser {
-            self.drag = Drag::Erase { started: false };
-            self.erase(ip, m.z);
-            return None;
-        }
-        let mut s = Shape { tool, pts: vec![ip], color: self.color(), width: self.style.width, text: String::new() };
-        let pic = self.pic.as_mut()?;
-        match tool {
-            Tool::Text => {
-                s.pts[0].1 -= (s.font_size() * 0.7) as i32;
-                pic.typing = true;
-            }
-            Tool::Step => {
-                let n = pic.state.shapes.iter().filter(|s| s.tool == Tool::Step).count() + 1;
-                s.text = n.to_string();
-                pic.live = Some(s);
-                pic.commit();
-                return None;
-            }
-            _ => self.drag = Drag::Draw,
-        }
-        let r = s.bounds();
-        pic.live = Some(s);
-        pic.compose(r);
         None
     }
 
-    fn erase(&mut self, p: Pt, z: f32) {
-        let Some(pic) = &mut self.pic else { return };
-        let g = Gfx::new(pic.comp.dc);
-        // Le tracé du dessus part en premier.
-        let hit = pic.state.shapes.iter().rposition(|s| s.hit(&g, p, 6.0 * self.scale / z));
-        drop(g);
-        if let (Some(i), Drag::Erase { started }) = (hit, &mut self.drag) {
-            // Un seul geste de gomme s'annule en une fois.
-            if !std::mem::replace(started, true) {
-                pic.checkpoint();
-            }
-            pic.state.shapes.remove(i);
-            pic.compose_all();
-        }
-    }
-
+    /// Renvoie `true` si l'affichage doit être rafraîchi.
     fn mouse_move(&mut self, p: Pt, shift: bool) -> bool {
-        let old = std::mem::replace(&mut self.mouse, p);
-        let Some(m) = self.map() else {
-            let before = self.hover;
-            self.hover = self.hit(p);
-            return before != self.hover;
-        };
-        let ip = m.to_image(p);
-        match self.drag {
-            Drag::None => {
-                let before = self.hover;
-                self.hover = self.hit(p);
-                return before != self.hover;
+        self.mouse = p;
+        let m = self.map();
+        match (self.drag, m) {
+            (Drag::Ink, Some(m)) => {
+                let reach = 6.0 * self.scale / m.z;
+                self.pic().unwrap().ink.drag(m.to_image(p), shift, reach);
             }
-            Drag::Slider => self.slide(p.0),
-            Drag::Pan { last } => {
-                self.pan = (self.pan.0 + (p.0 - last.0) as f32, self.pan.1 + (p.1 - last.1) as f32);
-                self.clamp_pan();
-                self.drag = Drag::Pan { last: p };
-            }
-            Drag::Erase { .. } => {
-                // Les mouvements rapides sautent des pixels : on gomme aussi entre deux positions.
-                let from = m.to_image(old);
-                let n = ((ip.0 - from.0).abs().max((ip.1 - from.1).abs()) / 4).clamp(1, 200);
-                for i in 1..=n {
-                    self.erase((from.0 + (ip.0 - from.0) * i / n, from.1 + (ip.1 - from.1) * i / n), m.z);
+            (Drag::Text, Some(m)) => {
+                if let Some(t) = self.pic().and_then(|p| p.text.as_mut()) {
+                    t.drag(m.to_image(p));
                 }
             }
-            Drag::Crop { edges, last } => {
-                let min = 8;
-                let b = m.view;
-                let q = (ip.0.clamp(b.x0, b.x1), ip.1.clamp(b.y0, b.y1));
-                let Some(r) = self.pic.as_mut().and_then(|p| p.crop.as_mut()) else { return false };
-                if edges == 0 {
-                    *r = r.offset(q.0 - last.0, q.1 - last.1).shifted_into(&b);
-                }
-                if edges & 1 != 0 {
-                    r.x0 = q.0.min(r.x1 - min).max(b.x0);
-                }
-                if edges & 2 != 0 {
-                    r.y0 = q.1.min(r.y1 - min).max(b.y0);
-                }
-                if edges & 4 != 0 {
-                    r.x1 = q.0.max(r.x0 + min).min(b.x1);
-                }
-                if edges & 8 != 0 {
-                    r.y1 = q.1.max(r.y0 + min).min(b.y1);
-                }
-                self.drag = Drag::Crop { edges, last: q };
+            (Drag::Crop(e, last), Some(m)) => {
+                let (q, pic) = (m.to_image(p), self.pic().unwrap());
+                let old = pic.crop.unwrap_or_default();
+                let n = move_edges(old, e, (q.0 - last.0, q.1 - last.1), &m.view);
+                pic.crop = Some(n);
+                let went = |a0: i32, a1: i32, b0: i32, b1: i32| if a0 != b0 { b0 - a0 } else { b1 - a1 };
+                let last = (last.0 + went(old.x0, old.x1, n.x0, n.x1), last.1 + went(old.y0, old.y1, n.y0, n.y1));
+                self.drag = Drag::Crop(e, last);
             }
-            Drag::Draw => {
-                let Some(pic) = &mut self.pic else { return false };
-                let Some(s) = &mut pic.live else { return false };
-                let before = s.bounds();
-                let a = s.pts[0];
-                match s.tool {
-                    Tool::Pen | Tool::Marker if !shift => {
-                        if s.end() == ip {
-                            return false;
-                        }
-                        s.pts.push(ip);
-                    }
-                    t => {
-                        s.pts.truncate(1);
-                        s.pts.push(if shift { constrain(t, a, ip) } else { ip });
-                    }
-                }
-                let r = before.union(&s.bounds());
-                pic.compose(r);
+            (Drag::Pan(last), Some(_)) => {
+                self.pan((p.0 - last.0) as f32, (p.1 - last.1) as f32);
+                self.drag = Drag::Pan(p);
+            }
+            (Drag::Seek | Drag::CutStart | Drag::CutEnd, _) => self.scrub(p.0),
+            _ => {
+                let hover = self.hit(p);
+                return std::mem::replace(&mut self.hover, hover) != hover;
             }
         }
         true
     }
-
     fn mouse_up(&mut self) {
-        if let Drag::Draw = std::mem::replace(&mut self.drag, Drag::None)
-            && let Some(p) = &mut self.pic
+        if std::mem::replace(&mut self.drag, Drag::None) == Drag::Ink
+            && let Some(p) = self.pic()
         {
-            // Un simple clic ne laisse une trace qu'avec le stylo ou le surligneur.
-            if p.live.as_ref().is_some_and(|s| s.pts.len() < 2 && !matches!(s.tool, Tool::Pen | Tool::Marker)) {
-                p.live = None;
-                p.compose_all();
-            } else {
-                p.commit();
-            }
+            p.ink.release();
         }
     }
-
     fn wheel(&mut self, delta: f32, ctrl: bool, shift: bool) {
-        if ctrl {
-            self.zoom_at(delta > 0.0);
+        if self.settings {
+            self.scroll = (self.scroll - (delta * self.scale * 0.6) as i32).clamp(0, self.max_scroll());
+        } else if ctrl {
+            if let Some(m) = self.map() {
+                self.zoom_to(m.z * 1.2f32.powf(delta / 120.0), self.mouse);
+            }
         } else {
-            let d = delta / 120.0 * 60.0 * self.scale;
-            if shift { self.pan.0 += d } else { self.pan.1 += d }
-            self.clamp_pan();
+            let d = delta * self.scale * 0.6;
+            if shift { self.pan(d, 0.0) } else { self.pan(0.0, d) }
         }
     }
 
-    fn key(&mut self, vk: u16, ctrl: bool, shift: bool) -> Option<Cmd> {
-        let k = VIRTUAL_KEY(vk);
-        self.status = None;
-        if ctrl {
-            let c = match vk as u8 {
-                b'N' => Cmd::New,
-                b'C' => Cmd::Copy,
-                b'S' => Cmd::Save,
-                b'Z' if shift => Cmd::Redo,
-                b'Z' => Cmd::Undo,
-                b'Y' => Cmd::Redo,
-                b'0' => {
-                    (self.zoom, self.pan) = (None, (0.0, 0.0));
-                    return None;
-                }
-                _ => return None,
-            };
-            return self.run(c);
+    fn time_x(&self, ms: i64) -> i32 {
+        let (t, _) = self.timeline();
+        let len = self.player().map_or(1, |p| p.info.ms.max(1));
+        t.x0 + (t.w() as i64 * ms / len) as i32
+    }
+    fn scrub(&mut self, x: i32) {
+        let (t, _) = self.timeline();
+        let drag = self.drag;
+        let Content::Video(v) = &mut self.content else { return };
+        let ms = v.info.ms * (x - t.x0).clamp(0, t.w()) as i64 / t.w().max(1) as i64;
+        if let Some((a, b)) = &mut v.cut {
+            const MIN: i64 = 200;
+            if drag == Drag::CutStart { *a = ms.min(*b - MIN).max(0) } else { *b = ms.max(*a + MIN) }
         }
-        let pic = self.pic.as_mut()?;
-        if pic.typing {
-            match (k, &mut pic.live) {
-                (VK_ESCAPE, live) => {
-                    *live = None;
-                    pic.typing = false;
-                }
-                (VK_RETURN, Some(t)) if shift => t.text.push('\n'),
-                (VK_RETURN, _) => pic.commit(),
-                (VK_BACK, Some(t)) => {
-                    t.text.pop();
-                }
-                _ => return None,
+        v.seek(ms);
+    }
+
+    /// Traite les commandes simples ; les autres sont renvoyées à la fenêtre.
+    fn run(&mut self, c: Cmd) -> Option<Cmd> {
+        match c {
+            Cmd::Photo => self.video_mode = false,
+            Cmd::Video => (self.video_mode, self.snip) = (true, self.snip.for_video()),
+            Cmd::Back => {
+                self.settings = false;
+                self.scroll = 0;
             }
-            pic.compose_all();
-            return None;
-        }
-        if pic.crop.is_some() {
-            return match k {
-                VK_RETURN => self.run(Cmd::CropOk),
-                VK_ESCAPE => self.run(Cmd::CropCancel),
-                _ => None,
-            };
-        }
-        let tool = match vk as u8 {
-            b'P' => Tool::Pen,
-            b'M' => Tool::Marker,
-            b'G' => Tool::Eraser,
-            b'L' => Tool::Line,
-            b'F' => Tool::Arrow,
-            b'R' => Tool::Rect,
-            b'E' => Tool::Ellipse,
-            b'T' => Tool::Text,
-            b'N' => Tool::Step,
-            b'B' => Tool::Pixelate,
-            _ => {
-                if k == VK_ESCAPE {
-                    (self.tool, self.flyout) = (None, false);
+            Cmd::Settings => self.settings = true,
+            Cmd::Undo => self.pic().into_iter().for_each(|p| p.ink.step(true)),
+            Cmd::Redo => self.pic().into_iter().for_each(|p| p.ink.step(false)),
+            Cmd::Crop => {
+                self.kit.tool = None;
+                if let Some(p) = self.pic() {
+                    p.ink.selected = None;
+                    p.text = None;
+                    p.zoom = None;
+                    p.crop = Some(p.ink.view());
                 }
-                return None;
             }
-        };
-        self.set_tool(tool);
+            Cmd::Trim => {
+                if let Content::Video(v) = &mut self.content {
+                    v.pause();
+                    v.cut = Some((0, v.info.ms));
+                }
+            }
+            Cmd::Dismiss => {
+                self.pic().into_iter().for_each(|p| p.crop = None);
+                if let Content::Video(v) = &mut self.content {
+                    v.cut = None;
+                }
+            }
+            Cmd::Apply if self.pic_ref().is_some() => {
+                let p = self.pic()?;
+                if let Some(r) = p.crop.take() {
+                    p.ink.crop(r);
+                }
+            }
+            Cmd::Play => self.player().into_iter().for_each(Player::toggle),
+            Cmd::Scan => {
+                self.kit.tool = None;
+                self.kit.shapes = false;
+                let p = self.pic()?;
+                p.ink.selected = None;
+                if p.text.take().is_none() {
+                    let read = Text::read(&p.ink.comp, p.ink.view());
+                    p.text = Some(read.clone().unwrap_or_default());
+                    match read {
+                        Err(e) => self.status = Some(format!("Lecture impossible : {e}")),
+                        Ok(t) if t.words.is_empty() => self.status = Some("Aucun texte trouvé".into()),
+                        _ => {}
+                    }
+                    return Some(Cmd::Scan);
+                }
+            }
+            Cmd::Redact => {
+                let set = settings::get();
+                let p = self.pic()?;
+                let t = p.text.as_ref()?;
+                let zones = match t.selected() {
+                    Some(r) => t.words[r].iter().map(|w| w.r.inflate(2)).collect(),
+                    None => t.sensitive(set.redact_mails, set.redact_phones),
+                };
+                if zones.is_empty() {
+                    self.status = Some("Aucune information à masquer".into());
+                    return Some(Cmd::Redact);
+                }
+                p.ink.add(zones.into_iter().map(|r| Shape::boxed(Tool::Redact, r, 0xFF000000, "")).collect(), false);
+            }
+            Cmd::Touch => settings::change(|s| s.touch_ink = !s.touch_ink),
+            Cmd::Tool(_) | Cmd::Shapes => {
+                if let Some(p) = self.pic() {
+                    p.text = None;
+                    p.ink.selected = None;
+                }
+                if self.kit.click(c) {
+                    return Some(c);
+                }
+            }
+            c => return Some(c),
+        }
         None
     }
 
-    /// Unité UTF-16 reçue de WM_CHAR.
-    fn char(&mut self, unit: u16) {
-        let Some(pic) = self.pic.as_mut().filter(|p| p.typing) else { return };
-        if (0xD800..0xDC00).contains(&unit) {
-            self.high_surrogate = unit;
-            return;
-        }
-        let pair = [self.high_surrogate, unit];
-        let units = if (0xDC00..0xE000).contains(&unit) { &pair[..] } else { &pair[1..] };
-        let Some(t) = &mut pic.live else { return };
-        t.text.extend(char::decode_utf16(units.iter().copied()).flatten().filter(|c| !c.is_control()));
-        pic.compose_all();
+    fn key(&mut self, k: VIRTUAL_KEY, ctrl: bool) -> Option<Cmd> {
+        let editing = self.pic_ref().is_some_and(|p| p.crop.is_some()) || self.player().is_some_and(|p| p.cut.is_some());
+        let picture = self.pic_ref().is_some() && !self.settings;
+        let center = {
+            let c = self.canvas();
+            ((c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2)
+        };
+        let c = match (k, ctrl) {
+            (VK_ESCAPE, _) if self.settings => Cmd::Back,
+            _ if self.settings => return None,
+            (VK_N, true) => Cmd::New,
+            (VK_O, true) => Cmd::Open,
+            (VK_RETURN, _) if editing => Cmd::Apply,
+            (VK_ESCAPE, _) if editing => Cmd::Dismiss,
+            _ if editing => return None,
+            (VK_S, true) if !matches!(self.content, Content::Empty) => Cmd::Save,
+            (VK_C, true) if !matches!(self.content, Content::Empty) => Cmd::Copy,
+            (VK_SPACE, _) if self.player().is_some() => Cmd::Play,
+            _ if !picture => return None,
+            (VK_Z, true) => Cmd::Undo,
+            (VK_Y, true) => Cmd::Redo,
+            (VK_P, true) => Cmd::Print,
+            (VK_A, true) => {
+                self.pic()?.text.iter_mut().for_each(Text::select_all);
+                return None;
+            }
+            (VK_OEM_PLUS | VK_ADD, true) => {
+                self.zoom_to(self.map()?.z * 1.25, center);
+                return None;
+            }
+            (VK_OEM_MINUS | VK_SUBTRACT, true) => {
+                self.zoom_to(self.map()?.z / 1.25, center);
+                return None;
+            }
+            (VK_0 | VK_NUMPAD0, true) => {
+                self.pic()?.zoom = None;
+                return None;
+            }
+            (VK_DELETE | VK_BACK, _) => {
+                self.pic()?.ink.delete_selected();
+                return None;
+            }
+            (VK_ESCAPE, _) => {
+                self.kit.tool = None;
+                let p = self.pic()?;
+                (p.text, p.ink.selected) = (None, None);
+                return None;
+            }
+            _ => return None,
+        };
+        self.run(c)
     }
 
     fn cursor(&self) -> PCWSTR {
-        if self.hover.is_some() || self.flyout_rects().is_some_and(|f| f.0.contains(self.mouse)) {
+        if self.hover.is_some() || self.settings || self.drag == Drag::None && self.over_bar(self.mouse) {
             return IDC_ARROW;
         }
-        let Some(m) = self.map() else { return IDC_ARROW };
-        if self.pic.as_ref().is_some_and(|p| p.crop.is_some()) {
+        let Some((m, p)) = self.map().zip(self.pic_ref()) else { return IDC_ARROW };
+        if let Some(crop) = p.crop {
             let edges = match self.drag {
-                Drag::Crop { edges, .. } => Some(edges),
-                _ => self.crop_edges(self.mouse),
+                Drag::Crop(e, _) => Some(e),
+                _ => edges_at(m.rect(crop), self.mouse, (10.0 * self.scale) as i32),
             };
-            return match edges {
-                Some(3 | 12) => IDC_SIZENWSE,
-                Some(6 | 9) => IDC_SIZENESW,
-                Some(1 | 4) => IDC_SIZEWE,
-                Some(2 | 8) => IDC_SIZENS,
-                Some(_) => IDC_SIZEALL,
-                None => IDC_ARROW,
-            };
+            return edges.map_or(IDC_ARROW, edge_cursor);
         }
-        let inside = self.canvas().contains(self.mouse) && m.view.contains(m.to_image(self.mouse));
-        match self.tool {
-            Some(Tool::Text) if inside => IDC_IBEAM,
-            Some(Tool::Eraser) if inside => IDC_HAND,
-            Some(_) if inside => IDC_CROSS,
-            _ => IDC_ARROW,
+        let q = m.to_image(self.mouse);
+        if !self.canvas().contains(self.mouse) || !m.view.contains(q) {
+            return IDC_ARROW;
         }
+        if let Some(t) = &p.text {
+            return if t.word_at(q).is_some() { IDC_IBEAM } else { IDC_ARROW };
+        }
+        let near = 8.0 * self.scale / m.z;
+        if let Some(s) = p.ink.selected_shape() {
+            if let Some(i) = s.handles().iter().position(|h| ((h.0 - q.0) as f32).hypot((h.1 - q.1) as f32) <= near) {
+                return if s.handles().len() == 2 { IDC_CROSS } else { edge_cursor([3, 2, 6, 4, 12, 8, 9, 1][i]) };
+            }
+            if s.hit(q, near) {
+                return IDC_SIZEALL;
+            }
+        }
+        if self.kit.tool.is_some() { IDC_CROSS } else { IDC_ARROW }
     }
 
     // ---- Dessin ----
 
     pub fn paint(&self) -> &Dib {
-        let t = self.theme();
-        let all = self.back.bounds();
-        let (buttons, bar_h) = self.layout();
-        let g = Gfx::new(self.back.dc);
-        g.fill(all, t.bg);
-        g.flush();
-        match (&self.pic, self.map()) {
-            (Some(pic), Some(m)) => self.draw_picture(&g, pic, &m),
-            _ => {
-                let cx = all.w() as f32 / 2.0;
-                let cy = (bar_h + all.h()) as f32 / 2.0;
-                let s = self.scale;
-                g.text_centered("Appuyez sur Impr écran ou cliquez sur Nouveau", cx, cy - 11.0 * s, Font::Ui, 14.0 * s, t.ink);
-                g.text_centered("pour capturer l'écran.", cx, cy + 11.0 * s, Font::Ui, 14.0 * s, t.ink);
-            }
-        }
-        g.clip(all);
-        g.fill(R::new(0, 0, all.x1, bar_h), t.bar);
-        g.fill(R::new(0, bar_h - 1, all.x1, bar_h), t.line);
-        for (c, r) in &buttons {
-            self.draw_button(&g, *c, *r);
-        }
-        self.draw_flyout(&g);
-        let s = self.scale;
-        if let Some((c, r)) = buttons.iter().find(|b| self.hover == Some(b.0) && !self.flyout) {
-            chip(&g, self.tooltip(*c), (r.x0, r.y1 + self.u(8.0)), s, &all);
-        }
-        if let Some(text) = self.status {
-            let w = g.measure(text, Font::Ui, 12.5 * s).0 as i32 + self.u(14.0);
-            chip(&g, text, ((all.w() - w) / 2, all.y1 - self.u(40.0)), s, &all);
-        }
-        g.flush();
-        drop(g);
-        &self.back
-    }
-
-    fn draw_picture(&self, g: &Gfx, pic: &Picture, m: &Map) {
+        let (d, t, s) = (&self.back, &self.theme, self.scale);
+        let g = Gfx::new(d.dc);
         let canvas = self.canvas();
-        g.clip(canvas);
-        g.frame(m.rect(m.view), self.theme().line, 1);
-        g.flush();
-        // Seule la partie visible de l'image est mise à l'échelle.
-        let shown = m.rect(m.view).intersect(&canvas);
-        if !shown.is_empty() {
-            let (a, b) = (m.to_image((shown.x0, shown.y0)), m.to_image((shown.x1, shown.y1)));
-            let src = R::new(a.0, a.1, b.0 + 1, b.1 + 1).intersect(&m.view);
-            let dst = m.rect(src);
-            unsafe {
-                IntersectClipRect(self.back.dc, canvas.x0, canvas.y0, canvas.x1, canvas.y1);
-                SetStretchBltMode(self.back.dc, if m.z < 1.0 { HALFTONE } else { COLORONCOLOR });
-                let _ = StretchBlt(
-                    self.back.dc,
-                    dst.x0,
-                    dst.y0,
-                    dst.w(),
-                    dst.h(),
-                    Some(pic.comp.dc),
-                    src.x0,
-                    src.y0,
-                    src.w(),
-                    src.h(),
-                    SRCCOPY,
-                );
-                SelectClipRgn(self.back.dc, None);
-            }
-        }
-        if pic.typing
-            && let Some(t) = &pic.live
-        {
-            let size = t.font_size();
-            let line = g.measure("|", Font::Bold, size).1;
-            let last = t.text.rsplit('\n').next().unwrap_or("");
-            let w = if last.is_empty() { 0.0 } else { g.measure(last, Font::Bold, size).0 };
-            let p = m.to_client(t.pts[0]);
-            let x = p.0 + (w + 1.0) * m.z;
-            let y = p.1 + t.text.matches('\n').count() as f32 * line * m.z;
-            for (color, width) in [(0xFFFFFFFF, 4.0), (t.color, 2.0)] {
-                g.lines(&[(x, y + 2.0), (x, y + line * m.z - 2.0)], color, width);
-            }
-        }
-        if let Some(c) = pic.crop {
-            let (r, all) = (m.rect(c), m.rect(m.view));
-            for part in [
-                R::new(all.x0, all.y0, all.x1, r.y0),
-                R::new(all.x0, r.y1, all.x1, all.y1),
-                R::new(all.x0, r.y0, r.x0, r.y1),
-                R::new(r.x1, r.y0, all.x1, r.y1),
-            ] {
-                if !part.is_empty() {
-                    g.fill(part, 0x99000000);
+        if self.settings {
+            g.fill(d.bounds(), t.bar);
+            self.draw_settings(&g);
+            g.fill(R::new(0, 0, d.w, self.u(48.0)), t.bar);
+            let h = g.measure("Paramètres", Font::Semi, 20.0 * s).1;
+            g.text("Paramètres", 52.0 * s, 24.0 * s - h / 2.0, Font::Semi, 20.0 * s, t.ink);
+        } else {
+            let editing = self.pic_ref().is_some_and(|p| p.crop.is_some());
+            let back = if editing && t.dark { 0xFF141414 } else { t.bg };
+            g.fill(d.bounds(), t.bar);
+            g.fill(canvas, back);
+            match &self.content {
+                Content::Empty => self.draw_hint(&g),
+                Content::Picture(p) => {
+                    g.flush();
+                    self.draw_picture(&g, p, canvas);
+                    // L'image zoomée peut déborder sur les barres.
+                    g.fill(R::new(0, 0, d.w, canvas.y0), t.bar);
+                    g.fill(R::new(0, canvas.y1, d.w, d.h), t.bar);
                 }
+                Content::Video(v) => self.draw_player(&g, v),
             }
-            g.frame(r, 0xFFFFFFFF, 1);
-            let (cx, cy) = ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
-            for p in [(r.x0, r.y0), (cx, r.y0), (r.x1, r.y0), (r.x1, cy), (r.x1, r.y1), (cx, r.y1), (r.x0, r.y1), (r.x0, cy)] {
-                g.disc(p.0 as f32, p.1 as f32, 6.0 * self.scale, 0xFFFFFFFF);
-                g.disc(p.0 as f32, p.1 as f32, 4.0 * self.scale, ACCENT);
+        }
+        let bars = self.bars();
+        for b in &bars {
+            b.draw(&g, t, self.hover);
+        }
+        if self.drag == Drag::None {
+            for b in &bars {
+                b.tip(&g, t, self.hover, &d.bounds());
             }
+        }
+        if let Some(text) = &self.status {
+            let w = g.measure(text, Font::Ui, TEXT * s).0 as i32 + self.u(32.0);
+            let r = R::xywh((d.w - w) / 2, d.h - self.u(110.0), w, self.u(38.0));
+            g.round(r, 8.0 * s, t.popup);
+            g.round_line(r, 8.0 * s, t.line);
+            g.text_centered(text, d.w as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0, Font::Ui, TEXT * s, t.ink);
+        }
+        g.flush();
+        d
+    }
+
+    fn draw_hint(&self, g: &Gfx) {
+        let (s, t, c) = (self.scale, &self.theme, self.canvas());
+        let (key, what) = if self.video_mode { ("R", "un enregistrement") } else { ("S", "une capture") };
+        let end = format!(" pour démarrer {what}");
+        let parts = [
+            ("Appuyez sur ", Font::Ui),
+            ("⊞", Font::Semi),
+            (" + ", Font::Ui),
+            ("Maj", Font::Semi),
+            (" + ", Font::Ui),
+            (key, Font::Semi),
+            (end.as_str(), Font::Ui),
+        ];
+        let logo = 14.0 * s;
+        let width = |p: &(&str, Font)| if p.0 == "⊞" { logo } else { g.measure(p.0, p.1, TEXT * s).0 };
+        let mut x = (c.w() as f32 - parts.iter().map(width).sum::<f32>()) / 2.0;
+        let cy = (c.y0 + c.y1) as f32 / 2.0;
+        let h = g.measure("A", Font::Ui, TEXT * s).1;
+        for p in &parts {
+            if p.0 == "⊞" {
+                // Touche Windows : quatre carreaux.
+                let d = 6.0 * s;
+                for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                    let (a, b) = (x + i * (d + s), cy - d - s / 2.0 + j * (d + s));
+                    g.fill_poly(&[(a, b), (a + d, b), (a + d, b + d), (a, b + d)], t.ink);
+                }
+            } else {
+                g.text(p.0, x, cy - h / 2.0, p.1, TEXT * s, t.ink);
+            }
+            x += width(p);
         }
     }
 
-    fn draw_button(&self, g: &Gfx, c: Cmd, r: R) {
-        let (t, s) = (self.theme(), self.scale);
-        let hover = self.hover == Some(c);
-        let active = match c {
-            Cmd::Tool(x) => self.tool == Some(x),
-            Cmd::Shapes => self.tool == Some(self.shape),
-            Cmd::Style => self.flyout,
-            _ => false,
-        };
-        let primary = matches!(c, Cmd::New | Cmd::CropOk);
-        if primary {
-            g.round(r.inflate(-self.u(1.0)), 5.0 * s, if hover { 0xFFEC7543 } else { ACCENT });
-        } else if hover || active || c == Cmd::CropCancel {
-            g.round(r.inflate(-self.u(1.0)), 5.0 * s, t.hover);
+    fn draw_picture(&self, g: &Gfx, p: &Picture, canvas: R) {
+        let (Some(m), s) = (self.map(), self.scale) else { return };
+        let to = m.rect(m.view);
+        unsafe {
+            let dc = self.back.dc;
+            IntersectClipRect(dc, canvas.x0, canvas.y0, canvas.x1, canvas.y1);
+            let v = m.view;
+            if m.z == 1.0 {
+                let _ = BitBlt(dc, to.x0, to.y0, v.w(), v.h(), Some(p.ink.comp.dc), v.x0, v.y0, SRCCOPY);
+            } else {
+                SetStretchBltMode(dc, if m.z < 1.0 { HALFTONE } else { COLORONCOLOR });
+                let _ = StretchBlt(dc, to.x0, to.y0, to.w(), to.h(), Some(p.ink.comp.dc), v.x0, v.y0, v.w(), v.h(), SRCCOPY);
+            }
+            SelectClipRgn(dc, None);
         }
-        let enabled = match (c, &self.pic) {
-            (Cmd::Undo, Some(p)) => !p.undo.is_empty(),
-            (Cmd::Redo, Some(p)) => !p.redo.is_empty(),
-            _ => true,
-        };
-        let ink = if primary { 0xFFFFFFFF } else if enabled { t.ink } else { t.faint };
-        let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
-        let icon = |glyph: &str, x: f32| g.text_centered(glyph, x, cy, Font::Icons, 17.0 * s, ink);
-        let labelled = |glyph: &str, text: &str| {
-            g.text_centered(glyph, r.x0 as f32 + 18.0 * s, cy, Font::Icons, 14.0 * s, ink);
-            let h = g.measure(text, Font::Ui, 13.5 * s).1;
-            g.text(text, r.x0 as f32 + 32.0 * s, cy - h / 2.0, Font::Ui, 13.5 * s, ink);
-        };
-        let chevron = || g.text_centered("\u{E70D}", r.x1 as f32 - 12.0 * s, cy, Font::Icons, 9.0 * s, ink);
-        match c {
-            Cmd::New => labelled("\u{E710}", "Nouveau"),
-            Cmd::CropOk => labelled("\u{E73E}", "Appliquer"),
-            Cmd::CropCancel => labelled("\u{E711}", "Annuler"),
-            Cmd::Mode => {
-                icon(SNIPS[self.snip.index()].1, r.x0 as f32 + 20.0 * s);
-                chevron();
+        g.clip(canvas);
+        if let Some(crop) = p.crop {
+            let r = m.rect(crop);
+            g.fill_around(to, &[r], 0.1, 0xA0000000);
+            draw_brackets(g, r, s, false);
+        } else if let Some(t) = &p.text {
+            t.draw(g, s, Some((to, 0x80000000)), |r| m.rect(r));
+        } else if let Some(sel) = p.ink.selected_shape() {
+            draw_selection(g, sel, s, |p| m.to_client(p));
+        }
+        g.clip(self.back.bounds());
+    }
+
+    fn draw_player(&self, g: &Gfx, v: &Player) {
+        let (s, t, (track, row)) = (self.scale, &self.theme, self.timeline());
+        let b = self.play_button();
+        if self.hover == Some(Cmd::Play) {
+            g.round(b, 4.0 * s, t.hover);
+        }
+        let cy = (row.y0 + row.y1) as f32 / 2.0;
+        draw_icon(g, if v.playing() { glyph::PAUSE } else { glyph::PLAY }, (b.x0 + b.x1) as f32 / 2.0, cy, s, t.ink);
+        let now = v.position();
+        g.text_centered(&clock(now as u64), 88.0 * s, cy, Font::Ui, 13.0 * s, t.ink);
+        g.text_centered(&clock(v.info.ms as u64), row.x1 as f32 - 46.0 * s, cy, Font::Ui, 13.0 * s, t.soft);
+        let line = |a: i32, b: i32, c: u32| g.lines(&[(a as f32, cy), (b.max(a) as f32, cy)], c, 4.0 * s);
+        line(track.x0, track.x1, t.faint);
+        let x = self.time_x(now);
+        if let Some((a, b)) = v.cut {
+            let (xa, xb) = (self.time_x(a), self.time_x(b));
+            g.fill(R::new(xa, track.y0, xb, track.y1), t.accent & 0xFFFFFF | 0x60000000);
+            for x in [xa, xb] {
+                let h = self.u(4.0);
+                g.round(R::new(x - h, track.y0 - h, x + h, track.y1 + h), 3.0 * s, t.ink);
             }
-            Cmd::Delay => {
-                if self.delay == 0 {
-                    icon("\u{E916}", r.x0 as f32 + 22.0 * s);
-                } else {
-                    g.text_centered(&format!("{} s", self.delay), r.x0 as f32 + 24.0 * s, cy, Font::Bold, 13.5 * s, ink);
+            g.fill(R::new(x, track.y0, x + self.u(2.0), track.y1), t.ink);
+        } else {
+            line(track.x0, x, t.accent);
+            g.disc(x as f32, cy, 9.0 * s, t.button);
+            g.disc(x as f32, cy, 6.0 * s, t.accent);
+        }
+    }
+
+    /// Lignes de la page : numéro, cadre, cadre du bouton. Et la hauteur totale.
+    #[allow(clippy::type_complexity)]
+    fn row_layout(&self) -> (Vec<(usize, Row, R, Option<R>)>, i32) {
+        let w = self.back.w.min(self.u(1064.0));
+        let (x0, x1) = ((self.back.w - w) / 2 + self.u(24.0), (self.back.w + w) / 2 - self.u(24.0));
+        let mut y = self.u(56.0) - self.scroll;
+        let mut out = vec![];
+        for (i, row) in rows().into_iter().enumerate() {
+            let h = self.u(match &row {
+                Row::Title(_) => 52.0,
+                Row::Extra(a, ..) if a.is_empty() => 48.0,
+                Row::Extra(..) => 56.0,
+                Row::Note(_) => 44.0,
+                _ => 68.0,
+            });
+            // Les lignes rattachées touchent la carte du dessus.
+            if !matches!(row, Row::Extra(..) | Row::Title(_)) {
+                y += self.u(4.0);
+            }
+            let r = R::new(x0, y, x1, y + h);
+            let cy = (r.y0 + r.y1) / 2;
+            let button = match &row {
+                Row::Toggle(..) => Some(R::xywh(r.x1 - self.u(56.0), cy - self.u(10.0), self.u(40.0), self.u(20.0))),
+                Row::Button(.., label, _) | Row::Extra(.., label, _) => {
+                    let bw = ((text_width(label, Font::Ui, TEXT) + 26.0) * self.scale) as i32;
+                    Some(R::xywh(r.x1 - self.u(16.0) - bw, cy - self.u(16.0), bw, self.u(32.0)))
                 }
-                chevron();
+                _ => None,
+            };
+            out.push((i, row, r, button));
+            y += h;
+        }
+        (out, y + self.scroll + self.u(24.0))
+    }
+    fn max_scroll(&self) -> i32 {
+        (self.row_layout().1 - self.back.h).max(0)
+    }
+
+    fn draw_settings(&self, g: &Gfx) {
+        let (s, t, set) = (self.scale, &self.theme, settings::get());
+        for (i, row, r, button) in self.row_layout().0 {
+            if r.y1 < 0 || r.y0 > self.back.h {
+                continue;
             }
-            Cmd::Tool(Tool::Pen) => icon("\u{E70F}", cx),
-            Cmd::Tool(Tool::Marker) => icon("\u{E7E6}", cx),
-            Cmd::Tool(Tool::Eraser) => icon("\u{E75C}", cx),
-            Cmd::Tool(Tool::Text) => g.text_centered("T", cx, cy, Font::Bold, 18.0 * s, ink),
-            Cmd::Tool(Tool::Step) => {
-                g.ellipse(cx - 8.0 * s, cy - 8.0 * s, 16.0 * s, 16.0 * s, ink, 1.5 * s);
-                g.text_centered("1", cx, cy, Font::Bold, 11.0 * s, ink);
-            }
-            Cmd::Tool(_) => {
-                let c = self.u(4.5);
-                for i in 0..9 {
-                    let cell = R::xywh(cx as i32 - c * 3 / 2 + i % 3 * c, cy as i32 - c * 3 / 2 + i / 3 * c, c, c);
-                    g.fill(cell, if i % 2 == 0 { ink } else { t.faint });
+            let cy = (r.y0 + r.y1) as f32 / 2.0;
+            let hover = self.hover == Some(Cmd::Row(i));
+            let limit = button.map_or(r.x1, |b| b.x0) as f32 - 70.0 * s;
+            let texts = |x: f32, title: &str, sub: &str| {
+                let h = g.measure("A", Font::Ui, TEXT * s).1;
+                let top = if sub.is_empty() { cy - h / 2.0 } else { cy - h };
+                g.clip(R::new(r.x0, r.y0, limit.max(r.x0 as f32) as i32, r.y1));
+                g.text(title, x, top, Font::Ui, TEXT * s, t.ink);
+                g.text(sub, x, cy + s, Font::Ui, 12.0 * s, t.soft);
+                g.clip(self.back.bounds());
+            };
+            let icon = |icon: Icon| draw_icon(g, icon, r.x0 as f32 + 28.0 * s, cy, s, t.ink);
+            match &row {
+                Row::Title(text) => g.text(text, r.x0 as f32, r.y1 as f32 - 28.0 * s, Font::Semi, TEXT * s, t.ink),
+                Row::Note(text) => g.text(text, r.x0 as f32, cy - 8.0 * s, Font::Ui, 12.0 * s, t.soft),
+                Row::Extra(title, sub, ..) => {
+                    g.fill(r, t.sub);
+                    texts(r.x0 as f32 + 56.0 * s, title, sub);
                 }
-            }
-            Cmd::Shapes => {
-                let (x, d, w) = (r.x0 as f32 + 20.0 * s, 7.0 * s, 1.6 * s);
-                match self.shape {
-                    Tool::Line => g.lines(&[(x - d, cy + d), (x + d, cy - d)], ink, w),
-                    Tool::Rect => g.rect(x - d, cy - d * 0.8, d * 2.0, d * 1.6, ink, w),
-                    Tool::Ellipse => g.ellipse(x - d, cy - d * 0.8, d * 2.0, d * 1.6, ink, w),
-                    _ => {
-                        g.lines(&[(x - d, cy + d), (x + d, cy - d)], ink, w);
-                        g.lines(&[(x - d * 0.1, cy - d), (x + d, cy - d), (x + d, cy + d * 0.1)], ink, w);
+                Row::Toggle(i, title, sub, o) => {
+                    g.round(r, 4.0 * s, t.card);
+                    g.round_line(r, 4.0 * s, t.line);
+                    icon(*i);
+                    texts(r.x0 as f32 + 56.0 * s, title, sub);
+                    let (on, b) = (option(&set, *o), button.unwrap());
+                    let label = if on { "Activé" } else { "Désactivé" };
+                    let (w, h) = g.measure(label, Font::Ui, TEXT * s);
+                    g.text(label, b.x0 as f32 - 12.0 * s - w, cy - h / 2.0, Font::Ui, TEXT * s, t.ink);
+                    let k = 10.0 * s;
+                    if on {
+                        g.round(b, k, if hover { shade(t.accent, t.dark) } else { t.accent });
+                        g.disc(b.x1 as f32 - k, cy, 6.5 * s, t.on_accent());
+                    } else {
+                        g.round(b, k, if hover { t.hover } else { t.card });
+                        g.round_line(b, k, t.soft);
+                        g.disc(b.x0 as f32 + k, cy, 6.0 * s, t.soft);
                     }
                 }
-                chevron();
+                Row::Button(i, title, sub, ..) => {
+                    g.round(r, 4.0 * s, t.card);
+                    g.round_line(r, 4.0 * s, t.line);
+                    icon(*i);
+                    texts(r.x0 as f32 + 56.0 * s, title, sub);
+                }
             }
-            Cmd::Style => {
-                g.disc(cx, cy, 10.0 * s, t.faint);
-                g.disc(cx, cy, 9.0 * s, self.color());
+            if let (Row::Button(.., label, _) | Row::Extra(.., label, _), Some(b)) = (&row, button) {
+                g.round(b, 4.0 * s, if hover { t.hover } else { t.button });
+                g.round_line(b, 4.0 * s, t.line);
+                g.text_centered(label, (b.x0 + b.x1) as f32 / 2.0, cy, Font::Ui, TEXT * s, t.ink);
             }
-            Cmd::Crop => icon("\u{E7A8}", cx),
-            Cmd::Undo => icon("\u{E7A7}", cx),
-            Cmd::Redo => icon("\u{E7A6}", cx),
-            Cmd::Copy => icon("\u{E8C8}", cx),
-            Cmd::Save => icon("\u{E74E}", cx),
-            Cmd::More => icon("\u{E712}", cx),
-        }
-        if active && c != Cmd::Style {
-            let half = self.u(8.0);
-            g.round(R::new(cx as i32 - half, r.y1 - self.u(4.0), cx as i32 + half, r.y1 - self.u(1.0)), 1.4 * s, ACCENT);
-        }
-    }
-
-    fn draw_flyout(&self, g: &Gfx) {
-        let Some((panel, dots, track)) = self.flyout_rects() else { return };
-        let (t, s) = (self.theme(), self.scale);
-        g.round(panel.inflate(1), 9.0 * s, t.line);
-        g.round(panel, 8.0 * s, t.bar);
-        let current = self.color();
-        for (r, color) in dots.iter().zip(COLORS) {
-            let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
-            if color == current {
-                g.disc(cx, cy, 14.0 * s, ACCENT);
-                g.disc(cx, cy, 12.0 * s, t.bar);
-            }
-            g.disc(cx, cy, 10.5 * s, t.faint);
-            g.disc(cx, cy, 9.5 * s, color);
-        }
-        let cy = (track.y0 + track.y1) as f32 / 2.0;
-        let x = track.x0 as f32 + (self.style.width - 1.0) / (MAX_WIDTH - 1.0) * track.w() as f32;
-        g.lines(&[(track.x0 as f32, cy), (track.x1 as f32, cy)], t.faint, 3.0 * s);
-        g.lines(&[(track.x0 as f32, cy), (x, cy)], ACCENT, 3.0 * s);
-        g.disc(x, cy, 9.0 * s, 0xFFFFFFFF);
-        g.disc(x, cy, 6.0 * s, ACCENT);
-        g.text_centered(&format!("{}", self.style.width), panel.x1 as f32 - 28.0 * s, cy, Font::Ui, 13.5 * s, t.ink);
-    }
-
-    fn tooltip(&self, c: Cmd) -> &'static str {
-        match c {
-            Cmd::New => "Nouvelle capture (Ctrl+N)",
-            Cmd::Mode => "Mode de capture",
-            Cmd::Delay => "Délai avant la capture",
-            Cmd::Tool(Tool::Pen) => "Stylo (P)",
-            Cmd::Tool(Tool::Marker) => "Surligneur (M)",
-            Cmd::Tool(Tool::Eraser) => "Gomme (G)",
-            Cmd::Tool(Tool::Text) => "Texte (T)",
-            Cmd::Tool(Tool::Step) => "Numéro (N)",
-            Cmd::Tool(_) => "Masquer (B)",
-            Cmd::Shapes => "Formes (L, F, R, E)",
-            Cmd::Style => "Couleur et épaisseur",
-            Cmd::Crop => "Rogner",
-            Cmd::CropOk => "Appliquer (Entrée)",
-            Cmd::CropCancel => "Annuler (Échap)",
-            Cmd::Undo => "Annuler (Ctrl+Z)",
-            Cmd::Redo => "Rétablir (Ctrl+Y)",
-            Cmd::Copy => "Copier (Ctrl+C)",
-            Cmd::Save => "Enregistrer sous (Ctrl+S)",
-            Cmd::More => "Options",
         }
     }
 }
@@ -997,27 +1004,36 @@ impl Editor {
 
 const CLASS: PCWSTR = w!("RustSnapEditor");
 const TIMER_STATUS: usize = 1;
+const TIMER_COPY: usize = 2;
+const TIMER_PLAY: usize = 3;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+/// Fin d'un découpage (wParam 0) ou d'un export GIF (wParam 1).
+const WM_JOB: u32 = WM_APP + 21;
 static OPEN: Mutex<Vec<isize>> = Mutex::new(vec![]);
 
 pub fn any_open() -> bool {
     !OPEN.lock().unwrap().is_empty()
 }
 
-fn dark_mode() -> bool {
-    crate::install::read_dword(
-        w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
-        w!("AppsUseLightTheme"),
-    ) == Some(0)
+pub fn round_corners(hwnd: HWND) {
+    let corner = DWMWCP_ROUND;
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const corner).cast(), 4) };
 }
 
 fn style_frame(hwnd: HWND, dark: bool) {
     let on = dark as u32;
-    // COLORREF 0x00BBGGRR ; ignoré avant Windows 11.
-    let caption = if dark { 0x2B2B2Bu32 } else { 0xFAFAFA };
-    unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const on).cast(), 4);
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&raw const caption).cast(), 4);
+    let _ = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const on).cast(), 4) };
+}
+
+/// Applique un changement de thème à toutes les fenêtres.
+pub fn refresh_theme() {
+    let theme = Theme::current();
+    for h in OPEN.lock().unwrap().clone() {
+        let hwnd = HWND(h as *mut _);
+        if with(hwnd, |e| std::mem::replace(&mut e.theme, theme) != theme) == Some(true) {
+            style_frame(hwnd, theme.dark);
+            redraw(hwnd);
+        }
     }
 }
 
@@ -1030,8 +1046,14 @@ fn redraw(hwnd: HWND) {
     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
 }
 
-/// Ouvre une fenêtre, avec ou sans image.
-pub fn open(img: Option<&Image>) -> Result<HWND> {
+fn monitor_info(hwnd: HWND) -> R {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) };
+    info.rcWork.into()
+}
+
+/// Ouvre une fenêtre vide, encore invisible.
+fn create() -> Result<HWND> {
     unsafe {
         let icon = LoadIconW(Some(crate::hinstance()), PCWSTR(1 as _)).unwrap_or_default();
         let class = WNDCLASSEXW {
@@ -1046,87 +1068,158 @@ pub fn open(img: Option<&Image>) -> Result<HWND> {
         RegisterClassExW(&class);
         let mon = crate::capture::current_monitor();
         let (s, area) = (mon.scale, mon.rect);
-        let (w, h) = ((620.0 * s) as i32, (260.0 * s) as i32);
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            CLASS,
-            w!("RustSnap"),
-            WS_OVERLAPPEDWINDOW,
-            area.x0 + (area.w() - w) / 2,
-            area.y0 + (area.h() - h) / 3,
-            w,
-            h,
-            None,
-            None,
-            Some(crate::hinstance()),
-            None,
-        )?;
+        let (w, h) = ((516.0 * s) as i32, (240.0 * s) as i32);
+        let (x, y) = (area.x0 + (area.w() - w) / 2, area.y0 + (area.h() - h) / 3);
+        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        let inst = Some(crate::hinstance());
+        let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), CLASS, w!("RustSnap"), style, x, y, w, h, None, None, inst, None)?;
         let mut client = RECT::default();
         let _ = GetClientRect(hwnd, &mut client);
-        let set = crate::settings::get();
-        let style = Style { color: set.color, marker: set.marker, width: set.width };
-        let dark = dark_mode();
-        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-        match Editor::new((client.right, client.bottom), scale, dark, style, Snip::from_index(set.mode), set.delay) {
-            Ok(e) => SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(e)) as isize),
+        match Editor::new((client.right, client.bottom), GetDpiForWindow(hwnd) as f32 / 96.0) {
+            Ok(e) => {
+                style_frame(hwnd, e.theme.dark);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(Box::new(e)) as isize)
+            }
             Err(e) => {
                 let _ = DestroyWindow(hwnd);
                 return Err(e);
             }
         };
         OPEN.lock().unwrap().push(hwnd.0 as isize);
-        style_frame(hwnd, dark);
-        if let Some(img) = img {
-            show_image(hwnd, img)?;
-        }
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        crate::to_front(hwnd);
         Ok(hwnd)
     }
 }
 
-/// Ramène une fenêtre existante, ou en ouvre une vide.
-pub fn open_or_focus() -> Result<()> {
-    let first = OPEN.lock().unwrap().first().copied();
-    match first {
-        Some(h) => {
-            let hwnd = HWND(h as *mut _);
-            unsafe {
-                if IsIconic(hwnd).as_bool() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                }
-            }
-            crate::to_front(hwnd);
-            Ok(())
-        }
-        None => open(None).map(|_| ()),
+fn present(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW });
     }
+    crate::to_front(hwnd);
+}
+
+/// Fenêtre à réutiliser, sauf si l'utilisateur préfère une fenêtre par capture.
+fn target() -> Result<HWND> {
+    let first = OPEN.lock().unwrap().last().copied();
+    match first {
+        Some(h) if !settings::get().multi_window => {
+            let hwnd = HWND(h as *mut _);
+            // L'utilisateur garde sa capture modifiée : la nouvelle va dans une autre fenêtre.
+            if may_discard(hwnd) { Ok(hwnd) } else { create() }
+        }
+        _ => create(),
+    }
+}
+
+pub fn open_image(img: &Image) -> Result<HWND> {
+    let hwnd = target()?;
+    show_image(hwnd, img)?;
+    present(hwnd);
+    Ok(hwnd)
+}
+
+pub fn open_video(path: &Path, saved: bool) -> std::result::Result<(), String> {
+    let hwnd = target().map_err(|e| e.message())?;
+    let res = show_video(hwnd, path, !saved);
+    present(hwnd);
+    res
+}
+
+/// Ramène une fenêtre existante, ou en ouvre une vide.
+pub fn open_or_focus() -> Result<HWND> {
+    let first = OPEN.lock().unwrap().last().copied();
+    let hwnd = first.map_or_else(create, |h| Ok(HWND(h as *mut _)))?;
+    present(hwnd);
+    Ok(hwnd)
+}
+
+pub fn open_settings() -> Result<()> {
+    let hwnd = open_or_focus()?;
+    execute(hwnd, Cmd::Settings);
+    Ok(())
+}
+
+/// Partage une capture depuis une fenêtre qui l'affiche.
+pub fn share_image(img: &Image) -> Result<()> {
+    let hwnd = open_image(img)?;
+    execute(hwnd, Cmd::Share);
+    Ok(())
+}
+
+/// Agrandit la fenêtre pour qu'une image de cette taille y tienne.
+fn grow(hwnd: HWND, w: i32, h: i32, s: f32) {
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            return;
+        }
+        let work = monitor_info(hwnd);
+        let (mut win, mut client) = (RECT::default(), RECT::default());
+        let _ = GetWindowRect(hwnd, &mut win);
+        let _ = GetClientRect(hwnd, &mut client);
+        let win: R = win.into();
+        let (fw, fh) = (win.w() - client.right, win.h() - client.bottom);
+        let w = (w + (40.0 * s) as i32).max((1168.0 * s) as i32) + fw;
+        let h = (h + (88.0 * s) as i32).max((751.0 * s) as i32) + fh;
+        let w = w.max(win.w()).min(work.w() * 9 / 10);
+        let h = h.max(win.h()).min(work.h() * 9 / 10);
+        let r = R::xywh((win.x0 + win.x1 - w) / 2, (win.y0 + win.y1 - h) / 2, w, h).shifted_into(&work);
+        let _ = SetWindowPos(hwnd, None, r.x0, r.y0, r.w(), r.h(), SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+/// Remplace le contenu ; l'ancien lecteur vidéo se ferme hors de l'emprunt.
+fn replace(hwnd: HWND, new: Content) {
+    let old = with(hwnd, |e| {
+        e.settings = false;
+        e.drag = Drag::None;
+        e.kit.tool = None;
+        std::mem::replace(&mut e.content, new)
+    });
+    drop(old);
 }
 
 /// Place une capture dans la fenêtre et agrandit celle-ci si besoin.
 pub fn show_image(hwnd: HWND, img: &Image) -> Result<()> {
+    replace(hwnd, Content::Empty);
     let Some(res) = with(hwnd, |e| e.set_image(img).map(|_| e.scale)) else { return Ok(()) };
-    let s = res?;
-    unsafe {
-        if !IsZoomed(hwnd).as_bool() {
-            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            let _ = GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info);
-            let work: R = info.rcWork.into();
-            let (mut win, mut client) = (RECT::default(), RECT::default());
-            let _ = GetWindowRect(hwnd, &mut win);
-            let _ = GetClientRect(hwnd, &mut client);
-            let win: R = win.into();
-            let (fw, fh) = (win.w() - client.right, win.h() - client.bottom);
-            let w = (img.w + (40.0 * s) as i32).max((900.0 * s) as i32) + fw;
-            let h = (img.h + (88.0 * s) as i32).max((420.0 * s) as i32) + fh;
-            let w = w.max(win.w()).min(work.w() * 9 / 10);
-            let h = h.max(win.h()).min(work.h() * 9 / 10);
-            let r = R::xywh((win.x0 + win.x1 - w) / 2, (win.y0 + win.y1 - h) / 2, w, h).shifted_into(&work);
-            let _ = SetWindowPos(hwnd, None, r.x0, r.y0, r.w(), r.h(), SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
+    grow(hwnd, img.w, img.h, res?);
     redraw(hwnd);
     Ok(())
+}
+
+fn show_video(hwnd: HWND, path: &Path, unsaved: bool) -> std::result::Result<(), String> {
+    replace(hwnd, Content::Empty);
+    let mut player = Player::open(hwnd, path)?;
+    player.unsaved = unsaved;
+    let (w, h) = (player.info.w, player.info.h);
+    replace(hwnd, Content::Video(Box::new(player)));
+    let s = with(hwnd, |e| {
+        e.video_mode = true;
+        e.snip = e.snip.for_video();
+        e.scale
+    });
+    grow(hwnd, w, h + 56, s.unwrap_or(1.0));
+    unsafe { SetTimer(Some(hwnd), TIMER_PLAY, 100, None) };
+    place_video(hwnd);
+    redraw(hwnd);
+    Ok(())
+}
+
+/// Aligne la vidéo sur la zone centrale, ou la masque derrière les paramètres.
+fn place_video(hwnd: HWND) {
+    let at = with(hwnd, |e| {
+        let (c, v) = (e.canvas(), e.player()?);
+        let m = 16 * 2;
+        let z = ((c.w() - m) as f32 / v.info.w as f32).min((c.h() - m) as f32 / v.info.h as f32).clamp(0.02, 1.0);
+        let (w, h) = ((v.info.w as f32 * z) as i32, (v.info.h as f32 * z) as i32);
+        let r = R::xywh((c.x0 + c.x1 - w) / 2, (c.y0 + c.y1 - h) / 2, w, h);
+        Some((r, !e.settings, v as *const Player))
+    });
+    if let Some(Some((r, visible, player))) = at {
+        // Même thread : le lecteur reste en place pendant ces appels, qui n'envoient rien à cette fenêtre.
+        let player = unsafe { &*player };
+        player.show(visible);
+        player.place(r);
+    }
 }
 
 /// Ferme toutes les fenêtres. `false` si l'utilisateur a préféré garder ses modifications.
@@ -1138,112 +1231,438 @@ pub fn close_all() -> bool {
     !any_open()
 }
 
-fn status(hwnd: HWND, text: &'static str) {
-    with(hwnd, |e| e.status = Some(text));
-    unsafe { SetTimer(Some(hwnd), TIMER_STATUS, 1800, None) };
+fn status(hwnd: HWND, text: &str) {
+    with(hwnd, |e| e.status = Some(text.into()));
+    unsafe { SetTimer(Some(hwnd), TIMER_STATUS, 2200, None) };
     redraw(hwnd);
 }
 
+fn check<T>(hwnd: HWND, what: &str, r: std::result::Result<T, String>) -> Option<T> {
+    r.inspect_err(|e| _ = crate::message(Some(hwnd), &format!("{what} : {e}"), MB_ICONERROR)).ok()
+}
+
+fn mark_saved(hwnd: HWND) {
+    with(hwnd, |e| match &mut e.content {
+        Content::Picture(p) => p.ink.unsaved = false,
+        Content::Video(v) => v.unsaved = false,
+        Content::Empty => {}
+    });
+}
+
+fn video_path(hwnd: HWND) -> Option<PathBuf> {
+    with(hwnd, |e| e.player().map(|v| v.path.clone())).flatten()
+}
+
 fn save(hwnd: HWND) -> bool {
-    let Some(img) = with(hwnd, |e| e.flatten()).flatten() else { return false };
-    let Some(path) = crate::output::ask_path(hwnd) else { return false };
-    let res = crate::output::encode_png(&img).map_err(|e| e.to_string());
-    match res.and_then(|png| std::fs::write(&path, png).map_err(|e| e.to_string())) {
-        Ok(()) => {
-            with(hwnd, |e| e.pic.as_mut().map(|p| p.unsaved = false));
-            status(hwnd, "Image enregistrée");
-            true
-        }
-        Err(e) => {
-            crate::message(Some(hwnd), &format!("Enregistrement impossible : {e}"), MB_ICONERROR);
-            false
-        }
+    let res = if let Some(src) = video_path(hwnd) {
+        let Some(path) = output::ask_path(hwnd, Ask::Video) else { return false };
+        // Enregistrer par-dessus le fichier affiché ne change rien.
+        if path == src { Ok(()) } else { std::fs::copy(&src, &path).map(|_| ()).map_err(|e| e.to_string()) }
+    } else {
+        let Some(img) = with(hwnd, |e| e.flatten()).flatten() else { return false };
+        let Some(path) = output::ask_path(hwnd, Ask::Image) else { return false };
+        output::write_image(&path, &img)
+    };
+    let ok = check(hwnd, "Enregistrement impossible", res).is_some();
+    if ok {
+        mark_saved(hwnd);
+        status(hwnd, "Fichier enregistré");
     }
+    ok
+}
+
+fn copy_picture(hwnd: HWND) -> std::result::Result<(), String> {
+    let Some(img) = with(hwnd, |e| {
+        let img = e.flatten();
+        if let Some(p) = e.pic() {
+            p.copied = p.ink.revision;
+        }
+        img
+    })
+    .flatten() else {
+        return Ok(());
+    };
+    let png = output::encode_png(&img).map_err(|e| e.to_string())?;
+    output::copy(hwnd, &img, &png).map_err(|e| e.message())
 }
 
 fn copy(hwnd: HWND) {
-    let Some(img) = with(hwnd, |e| e.flatten()).flatten() else { return };
-    let res = crate::output::encode_png(&img)
-        .map_err(|e| e.to_string())
-        .and_then(|png| crate::output::copy(hwnd, &img, &png).map_err(|e| e.message()));
-    match res {
-        Ok(()) => {
-            with(hwnd, |e| e.pic.as_mut().map(|p| p.unsaved = false));
-            status(hwnd, "Image copiée");
-        }
-        Err(e) => {
-            crate::message(Some(hwnd), &format!("Copie impossible : {e}"), MB_ICONERROR);
-        }
+    let words = with(hwnd, |e| {
+        let t = e.pic()?.text.as_ref()?;
+        t.selected().map(|_| t.text(settings::get().text_join_lines))
+    });
+    if let Some(Some(text)) = words {
+        return copied(hwnd, output::copy_text(hwnd, &text).map_err(|e| e.message()), "Texte copié");
+    }
+    if let Some(path) = video_path(hwnd) {
+        return copied(hwnd, output::copy_file(hwnd, &path).map_err(|e| e.message()), "Vidéo copiée");
+    }
+    copied(hwnd, copy_picture(hwnd), "Image copiée");
+}
+fn copied(hwnd: HWND, r: std::result::Result<(), String>, text: &str) {
+    if check(hwnd, "Copie impossible", r).is_some() {
+        status(hwnd, text);
     }
 }
 
-/// `true` si l'image actuelle peut être abandonnée.
+/// Fichier à transmettre à une autre application.
+fn as_file(hwnd: HWND) -> std::result::Result<PathBuf, String> {
+    if let Some(p) = video_path(hwnd) {
+        return Ok(p);
+    }
+    let img = with(hwnd, |e| e.flatten()).flatten().ok_or("aucune image")?;
+    let png = output::encode_png(&img).map_err(|e| e.to_string())?;
+    output::temp_png(&png).map_err(|e| e.to_string())
+}
+
+/// `true` si le contenu actuel peut être abandonné.
 fn may_discard(hwnd: HWND) -> bool {
-    if !with(hwnd, |e| e.unsaved()).unwrap_or(false) {
+    let set = settings::get();
+    let ask = with(hwnd, |e| {
+        let video = e.player().is_some();
+        // Une vidéo qui n'existe que dans un fichier temporaire serait perdue.
+        e.unsaved() && if video { set.video_ask_save || !set.video_auto_save } else { set.ask_save }
+    });
+    if ask != Some(true) {
         return true;
     }
-    crate::to_front(hwnd);
-    match crate::message(Some(hwnd), "Enregistrer les modifications de cette capture ?", MB_YESNOCANCEL | MB_ICONQUESTION) {
+    present(hwnd);
+    match crate::message(Some(hwnd), "Voulez-vous enregistrer les modifications ?", MB_YESNOCANCEL | MB_ICONQUESTION) {
         IDYES => save(hwnd),
         IDNO => true,
         _ => false,
     }
 }
 
+fn open_file(hwnd: HWND) {
+    let Some(path) = output::ask_path(hwnd, Ask::Open) else { return };
+    if !may_discard(hwnd) {
+        return;
+    }
+    let video = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    let res = if video {
+        show_video(hwnd, &path, false)
+    } else {
+        let img = output::read_image(&path).ok_or("format non reconnu".to_string());
+        img.and_then(|i| show_image(hwnd, &i).map_err(|e| e.message()))
+    };
+    check(hwnd, "Ouverture impossible", res);
+}
+
+/// Travail long sur une vidéo, hors du thread de l'interface.
+fn job(hwnd: HWND, gif: bool, f: impl FnOnce() -> std::result::Result<PathBuf, String> + Send + 'static) {
+    with(hwnd, |e| e.status = Some(if gif { "Création du GIF…" } else { "Découpage…" }.into()));
+    redraw(hwnd);
+    let h = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let res = Box::into_raw(Box::new(f()));
+        let to = Some(HWND(h as *mut _));
+        if unsafe { PostMessageW(to, WM_JOB, WPARAM(gif as usize), LPARAM(res as isize)) }.is_err() {
+            drop(unsafe { Box::from_raw(res) });
+        }
+    });
+}
+
+fn context_menu(hwnd: HWND, p: Pt) {
+    let state = with(hwnd, |e| {
+        let editing = e.pic_ref().is_none_or(|p| p.crop.is_some());
+        let some = e.pic_ref().and_then(|p| p.text.as_ref()).map(|t| t.selected().is_some());
+        (!editing && !e.settings && e.canvas().contains(p), some, e.scale)
+    });
+    let Some((true, text, s)) = state else { return };
+    let mut at = POINT { x: p.0, y: p.1 };
+    let _ = unsafe { ClientToScreen(hwnd, &mut at) };
+    let place = Place::At((at.x, at.y));
+    let (items, cmds) = if let Some(selected) = text {
+        let items = vec![
+            item(Some(glyph::COPY), "Copier le texte", "Ctrl+C").enabled(selected),
+            item(None, "Sélectionner tout", "Ctrl+A"),
+            item(Some(glyph::REDACT), "Masquer le texte", "").enabled(selected),
+        ];
+        (items, vec![Cmd::Copy, Cmd::CopyAll, Cmd::Redact])
+    } else {
+        let items = vec![
+            item(Some(glyph::SAVE), "Enregistrer sous", "Ctrl+S"),
+            item(Some(glyph::COPY), "Copier", "Ctrl+C"),
+            item(Some(glyph::SHARE), "Partager", ""),
+            item(Some(Icon::Search), "Recherche visuelle avec Bing", "").split(),
+        ];
+        (items, vec![Cmd::Save, Cmd::Copy, Cmd::Share, Cmd::Search])
+    };
+    match popup::menu(hwnd, place, items, s).map(|i| cmds[i]) {
+        Some(Cmd::CopyAll) => {
+            with(hwnd, |e| e.pic().and_then(|p| p.text.as_mut()).map(Text::select_all));
+        }
+        Some(c) => act(hwnd, |e| e.run(c)),
+        None => {}
+    }
+}
+
+fn set_row(hwnd: HWND, i: usize, at: R, s: f32) {
+    let Some(row) = rows().into_iter().nth(i) else { return };
+    let what = match row {
+        Row::Toggle(.., o) => {
+            toggle(o);
+            if o == Opt::Hotkeys {
+                crate::apply_hotkeys();
+            }
+            return;
+        }
+        Row::Button(.., d) | Row::Extra(.., d) => d,
+        _ => return,
+    };
+    match what {
+        Do::Folder => {
+            if let Some(p) = output::ask_folder(hwnd) {
+                settings::change(|s| s.folder = p);
+            }
+        }
+        Do::VideoFolder => {
+            if let Some(p) = output::ask_folder(hwnd) {
+                settings::change(|s| s.video_folder = p);
+            }
+        }
+        Do::OpenFolder => output::reveal(&output::folder()),
+        Do::OpenVideoFolder => output::reveal(&output::video_folder()),
+        Do::BorderStyle => {
+            let set = settings::get();
+            let mut p = Palette::new(COLORS.to_vec(), set.border_color, false, Some((set.border_width, 1.0, 20.0)), s);
+            popup::run(hwnd, Place::Below(at), &mut p);
+            settings::change(|s| (s.border_color, s.border_width) = (p.color, p.size.unwrap().0));
+        }
+        Do::Theme => {
+            let now = settings::get().theme;
+            let mark = |i: u32| if i == now { Mark::Current } else { Mark::None };
+            let items = vec![
+                item(None, "Clair", "").mark(mark(1)),
+                item(None, "Sombre", "").mark(mark(2)),
+                item(None, "Utiliser le paramètre système", "").mark(mark(0)),
+            ];
+            if let Some(i) = popup::menu(hwnd, Place::Below(at), items, s) {
+                settings::change(|s| s.theme = [1, 2, 0][i]);
+                refresh_theme();
+            }
+        }
+        Do::CheckUpdate => {
+            status(hwnd, "Recherche en cours…");
+            crate::check_updates(true);
+        }
+        Do::Install => crate::install_and_restart(),
+        Do::Site => _ = system::shell(w!("open"), env!("CARGO_PKG_REPOSITORY"), ""),
+    }
+}
+
 /// Commandes qui ouvrent un menu, un dialogue ou une capture : hors de tout emprunt de l'état.
 fn execute(hwnd: HWND, c: Cmd) {
-    let anchor = with(hwnd, |e| e.button(c)).flatten().unwrap_or_default();
-    let mut at = POINT { x: anchor.x0, y: anchor.y1 };
+    let Some((anchor, s)) = with(hwnd, |e| (e.button(c).unwrap_or_default(), e.scale)) else { return };
+    let mut at = POINT { x: anchor.x0, y: anchor.y0 };
     let _ = unsafe { ClientToScreen(hwnd, &mut at) };
-    let menu = |items: &[(String, bool)]| crate::popup(hwnd, (at.x, at.y), items);
+    let at = R::xywh(at.x, at.y, anchor.w(), anchor.h());
+    let menu = |items| popup::menu(hwnd, Place::Below(at), items, s);
+    let mark = |on: bool| if on { Mark::Current } else { Mark::None };
     match c {
         Cmd::New => {
             if may_discard(hwnd)
-                && let Some((snip, delay)) = with(hwnd, |e| (e.snip, e.delay))
+                && let Some((snip, delay, video)) = with(hwnd, |e| (e.snip, e.delay, e.video_mode))
             {
-                crate::snip_from(hwnd, snip, delay);
+                crate::snip_from(hwnd, snip, if video { 0 } else { delay }, video);
             }
         }
+        Cmd::TextMode => crate::text_from(hwnd),
         Cmd::Mode => {
-            let now = with(hwnd, |e| e.snip);
-            let items: Vec<_> = SNIPS.iter().map(|s| (s.2.to_string(), Some(s.0) == now)).collect();
-            if let Some(i) = menu(&items) {
+            let Some((now, video)) = with(hwnd, |e| (e.snip, e.video_mode)) else { return };
+            let list = if video { &SNIPS[..2] } else { &SNIPS[..] };
+            if let Some(i) = menu(list.iter().map(|m| item(Some(m.1), m.2, "").mark(mark(m.0 == now))).collect()) {
                 with(hwnd, |e| e.snip = Snip::from_index(i));
-                crate::settings::change(|s| s.mode = i);
+                settings::change(|s| s.mode = i);
             }
         }
         Cmd::Delay => {
             let now = with(hwnd, |e| e.delay);
-            let label = |d: u32| if d == 0 { "Sans délai".into() } else { format!("{d} secondes") };
-            let items: Vec<_> = DELAYS.iter().map(|d| (label(*d), Some(*d) == now)).collect();
-            if let Some(i) = menu(&items) {
+            let label = |d: u32| if d == 0 { "Aucun délai".into() } else { format!("Délai de {d} secondes") };
+            let entry = |d: &u32| item(Some(Icon::Timer(*d)), &label(*d), "").mark(mark(Some(*d) == now));
+            if let Some(i) = menu(DELAYS.iter().map(entry).collect()) {
                 with(hwnd, |e| e.delay = DELAYS[i]);
-                crate::settings::change(|s| s.delay = DELAYS[i]);
+                settings::change(|s| s.delay = DELAYS[i]);
             }
         }
-        Cmd::Shapes => {
-            let now = with(hwnd, |e| e.tool).flatten();
-            let items: Vec<_> = SHAPE_TOOLS.iter().map(|t| (t.1.to_string(), Some(t.0) == now)).collect();
-            if let Some(i) = menu(&items) {
-                with(hwnd, |e| e.set_tool(SHAPE_TOOLS[i].0));
+        Cmd::Zoom => {
+            let z = with(hwnd, |e| e.pic_ref().and_then(|p| p.zoom)).flatten();
+            let mut items = vec![item(None, "Ajuster à la fenêtre", "").mark(mark(z.is_none()))];
+            items.extend(ZOOMS.iter().map(|v| item(None, &format!("{} %", v * 100.0), "").mark(mark(z == Some(*v)))));
+            if let Some(i) = menu(items) {
+                with(hwnd, |e| {
+                    let c = e.canvas();
+                    match i.checked_sub(1) {
+                        Some(i) => e.zoom_to(ZOOMS[i], ((c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2)),
+                        None => e.pic().into_iter().for_each(|p| p.zoom = None),
+                    }
+                });
             }
         }
+        Cmd::More => {
+            let kind = with(hwnd, |e| (e.pic_ref().is_some(), e.player().is_some()));
+            let mut list = vec![(item(Some(glyph::FOLDER), "Ouvrir un fichier", "Ctrl+O"), Cmd::Open)];
+            if kind == Some((true, false)) {
+                list.push((item(Some(glyph::PRINT), "Imprimer", "Ctrl+P"), Cmd::Print));
+                list.push((item(Some(Icon::Search), "Recherche visuelle avec Bing", ""), Cmd::Search));
+                list.push((item(Some(glyph::PAINT), "Éditer dans Paint", ""), Cmd::Paint));
+            }
+            if kind == Some((false, true)) {
+                list.push((item(Some(glyph::IMAGE), "Exporter en GIF", ""), Cmd::Gif));
+                list.push((item(Some(glyph::FOLDER), "Ouvrir l'emplacement", ""), Cmd::Folder));
+            }
+            list.push((item(Some(glyph::SETTINGS), "Paramètres", ""), Cmd::Settings));
+            let (items, cmds): (Vec<_>, Vec<_>) = list.into_iter().unzip();
+            if let Some(i) = menu(items) {
+                execute(hwnd, cmds[i]);
+            }
+        }
+        Cmd::Settings => {
+            with(hwnd, |e| {
+                e.player().into_iter().for_each(Player::pause);
+                e.run(Cmd::Settings)
+            });
+            // La page demande plus de place que la petite fenêtre vide.
+            grow(hwnd, 0, 0, s);
+        }
+        Cmd::RedactMenu => {
+            let some = with(hwnd, |e| e.pic_ref().is_some_and(|p| p.ink.has(Tool::Redact))) == Some(true);
+            let mut items = redact_items();
+            items.push(item(None, "Supprimer toutes les informations masquées", "").enabled(some).split());
+            match menu(items) {
+                Some(0) => settings::change(|s| s.redact_mails = !s.redact_mails),
+                Some(1) => settings::change(|s| s.redact_phones = !s.redact_phones),
+                Some(_) => _ = with(hwnd, |e| e.pic().map(|p| p.ink.retain(|s| s.tool != Tool::Redact))),
+                None => {}
+            }
+        }
+        Cmd::CopyAll => {
+            let join = settings::get().text_join_lines;
+            let text = with(hwnd, |e| {
+                let t = e.pic()?.text.as_mut()?;
+                t.sel = None;
+                Some(t.text(join))
+            });
+            if let Some(Some(t)) = text {
+                copied(hwnd, output::copy_text(hwnd, &t).map_err(|e| e.message()), "Texte copié");
+            }
+        }
+        Cmd::CopyTable => {
+            if let Some(Some(t)) = with(hwnd, |e| e.pic_ref()?.text.as_ref().map(Text::table)) {
+                copied(hwnd, output::copy_table(hwnd, &t).map_err(|e| e.message()), "Tableau copié");
+            }
+        }
+        // Le résultat est déjà dans la bulle d'état.
+        Cmd::Scan | Cmd::Redact => _ = unsafe { SetTimer(Some(hwnd), TIMER_STATUS, 2200, None) },
         Cmd::Copy => copy(hwnd),
-        Cmd::Save => {
-            save(hwnd);
+        Cmd::Save => _ = save(hwnd),
+        Cmd::Share => {
+            let res = as_file(hwnd).and_then(|p| system::share(hwnd, &p).map_err(|e| e.message()));
+            check(hwnd, "Partage impossible", res);
         }
-        Cmd::More => crate::show_menu(hwnd, (at.x, at.y)),
+        Cmd::Paint | Cmd::Print => {
+            let run = if c == Cmd::Paint { system::paint } else { system::print };
+            let res = as_file(hwnd).and_then(|p| if run(&p) { Ok(()) } else { Err("application introuvable".into()) });
+            check(hwnd, "Ouverture impossible", res);
+        }
+        Cmd::Search => {
+            if let Some(img) = with(hwnd, |e| e.flatten()).flatten() {
+                let png = output::encode_png(&img).map_err(|e| e.to_string());
+                check(hwnd, "Recherche impossible", png.and_then(|p| system::visual_search(&p).map_err(|e| e.to_string())));
+            }
+        }
+        Cmd::Open => open_file(hwnd),
+        Cmd::Folder => {
+            if let Some(dir) = video_path(hwnd).as_deref().and_then(Path::parent) {
+                output::reveal(dir);
+            }
+        }
+        Cmd::Gif => {
+            if let (Some(src), Some(out)) = (video_path(hwnd), output::ask_path(hwnd, Ask::Gif)) {
+                job(hwnd, true, move || video::to_gif(&src, &out).map(|_| out));
+            }
+        }
+        Cmd::Apply => {
+            let cut = with(hwnd, |e| match &mut e.content {
+                Content::Video(v) => v.cut.take().map(|c| (v.path.clone(), c, v.info.ms)),
+                _ => None,
+            });
+            if let Some(Some((path, (a, b), ms))) = cut
+                && (a, b) != (0, ms)
+            {
+                job(hwnd, false, move || video::trim(&path, a, b));
+            }
+        }
+        Cmd::Row(i) => {
+            set_row(hwnd, i, at, s);
+            with(hwnd, |e| e.scroll = e.scroll.min(e.max_scroll()));
+        }
+        Cmd::Tool(_) | Cmd::Emoji | Cmd::Fill | Cmd::Outline => {
+            let Some(mut style) = with(hwnd, |e| e.kit.style) else { return };
+            let picked = tool_popup(hwnd, c, at, &mut style, s);
+            with(hwnd, |e| {
+                e.kit.style = style;
+                let Some(m) = e.map() else { return };
+                let c = e.canvas();
+                match picked {
+                    Picked::Emoji(text) => {
+                        let mid = m.to_image(((c.x0 + c.x1) / 2, (c.y0 + c.y1) / 2));
+                        let d = ((64.0 * s / m.z) as i32).min(m.view.w()).min(m.view.h()).max(8);
+                        let r = R::xywh(mid.0 - d / 2, mid.1 - d / 2, d, d).shifted_into(&m.view);
+                        e.kit.tool = None;
+                        e.pic().unwrap().ink.add(vec![Shape::boxed(Tool::Emoji, r, 0, text)], true);
+                    }
+                    Picked::Restyle => e.pic().unwrap().ink.restyle(&style),
+                    Picked::ClearInk => e.pic().unwrap().ink.retain(|s| s.tool.movable()),
+                    Picked::Nothing => {}
+                }
+            });
+        }
         _ => {}
     }
+    refresh(hwnd);
+}
+
+/// Redessine et programme la copie automatique si l'image a changé.
+fn refresh(hwnd: HWND) {
+    let changed = with(hwnd, |e| {
+        // Le survol a pu changer pendant un menu.
+        e.pic().is_some_and(|p| p.copied != p.ink.revision && !p.ink.dragging())
+    });
+    if changed == Some(true) && settings::get().auto_copy {
+        unsafe { SetTimer(Some(hwnd), TIMER_COPY, 500, None) };
+    }
+    place_video(hwnd);
     redraw(hwnd);
 }
 
 fn act(hwnd: HWND, f: impl FnOnce(&mut Editor) -> Option<Cmd>) {
     let cmd = with(hwnd, f).flatten();
-    redraw(hwnd);
-    if let Some(c) = cmd {
-        execute(hwnd, c);
+    match cmd {
+        Some(c) => execute(hwnd, c),
+        None => refresh(hwnd),
     }
+}
+
+fn job_done(hwnd: HWND, gif: bool, res: std::result::Result<PathBuf, String>) {
+    with(hwnd, |e| e.status = None);
+    redraw(hwnd);
+    if gif {
+        if check(hwnd, "Export impossible", res).is_some() {
+            status(hwnd, "GIF enregistré");
+        }
+    } else if let Some(path) = check(hwnd, "Découpage impossible", res) {
+        let shown = show_video(hwnd, &path, true);
+        if check(hwnd, "Lecture impossible", shown).is_some() && settings::get().video_auto_copy {
+            let _ = output::copy_file(hwnd, &path);
+        }
+    }
+}
+
+/// Le message souris vient-il d'un écran tactile ? (signature documentée par Microsoft)
+fn from_touch() -> bool {
+    unsafe { GetMessageExtraInfo().0 as u32 & 0xFFFFFF80 == 0xFF515780 }
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1266,16 +1685,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 with(hwnd, |e| {
                     if let Ok(d) = Dib::new(w, h) {
                         e.back = d;
-                        e.clamp_pan();
+                        e.scroll = e.scroll.min(e.max_scroll());
                     }
                 });
+                place_video(hwnd);
                 redraw(hwnd);
             }
         }
+        WM_VIDEO_PAINT => _ = with(hwnd, |e| e.player().map(Player::repaint)),
         WM_GETMINMAXINFO => unsafe {
             let s = GetDpiForWindow(hwnd) as f32 / 96.0;
             let info = &mut *(lp.0 as *mut MINMAXINFO);
-            info.ptMinTrackSize = POINT { x: (520.0 * s) as i32, y: (240.0 * s) as i32 };
+            info.ptMinTrackSize = POINT { x: (516.0 * s) as i32, y: (240.0 * s) as i32 };
         },
         WM_DPICHANGED => unsafe {
             with(hwnd, |e| e.scale = (wp.0 & 0xFFFF) as f32 / 96.0);
@@ -1283,13 +1704,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let _ = SetWindowPos(hwnd, None, r.x0, r.y0, r.w(), r.h(), SWP_NOZORDER | SWP_NOACTIVATE);
             redraw(hwnd);
         },
-        WM_SETTINGCHANGE => {
-            let dark = dark_mode();
-            if with(hwnd, |e| std::mem::replace(&mut e.dark, dark) != dark) == Some(true) {
-                style_frame(hwnd, dark);
-                redraw(hwnd);
-            }
-        }
+        WM_SETTINGCHANGE => refresh_theme(),
         WM_SETCURSOR if lp.0 as u16 as u32 == HTCLIENT => {
             if let Some(Ok(c)) = with(hwnd, |e| e.cursor()).map(|c| unsafe { LoadCursorW(None, c) }) {
                 unsafe { SetCursor(Some(c)) };
@@ -1297,19 +1712,22 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             return LRESULT(1);
         }
         WM_LBUTTONDOWN => {
+            let touch = from_touch();
             unsafe { SetCapture(hwnd) };
-            let cmd = with(hwnd, |e| e.mouse_down(p)).flatten();
+            let cmd = with(hwnd, |e| e.mouse_down(p, touch)).flatten();
             redraw(hwnd);
             if let Some(c) = cmd {
                 let _ = unsafe { ReleaseCapture() };
                 execute(hwnd, c);
+            } else {
+                refresh(hwnd);
             }
         }
         WM_MBUTTONDOWN => {
             unsafe { SetCapture(hwnd) };
             with(hwnd, |e| {
-                if let Drag::None = e.drag {
-                    e.drag = Drag::Pan { last: p }
+                if e.drag == Drag::None {
+                    e.drag = Drag::Pan(p);
                 }
             });
         }
@@ -1331,7 +1749,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_LBUTTONUP | WM_MBUTTONUP => {
             act(hwnd, |e| {
-                if !matches!(e.drag, Drag::None) {
+                if e.drag != Drag::None {
                     e.mouse_move(p, down(VK_SHIFT));
                 }
                 e.mouse_up();
@@ -1344,22 +1762,40 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             e.mouse_up();
             None
         }),
+        WM_RBUTTONUP => context_menu(hwnd, p),
         WM_MOUSEWHEEL => act(hwnd, |e| {
             e.wheel((wp.0 >> 16) as i16 as f32, down(VK_CONTROL), down(VK_SHIFT));
             None
         }),
-        WM_KEYDOWN => act(hwnd, |e| e.key(wp.0 as u16, down(VK_CONTROL) && !down(VK_MENU), down(VK_SHIFT))),
-        WM_CHAR => act(hwnd, |e| {
-            e.char(wp.0 as u16);
-            None
-        }),
-        WM_TIMER if wp.0 == TIMER_STATUS => {
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_STATUS) };
-            with(hwnd, |e| e.status = None);
-            redraw(hwnd);
+        WM_KEYDOWN => act(hwnd, |e| e.key(VIRTUAL_KEY(wp.0 as u16), down(VK_CONTROL) && !down(VK_MENU))),
+        WM_TIMER => match wp.0 {
+            TIMER_STATUS => {
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_STATUS) };
+                with(hwnd, |e| e.status = None);
+                redraw(hwnd);
+            }
+            TIMER_COPY => {
+                let _ = unsafe { KillTimer(Some(hwnd), TIMER_COPY) };
+                // En cas d'échec, une copie manuelle affichera l'erreur.
+                let _ = copy_picture(hwnd);
+            }
+            _ => match with(hwnd, |e| e.player().map(Player::playing)).flatten() {
+                Some(_) => redraw(hwnd),
+                None => _ = unsafe { KillTimer(Some(hwnd), TIMER_PLAY) },
+            },
+        },
+        WM_JOB => {
+            let res = unsafe { Box::from_raw(lp.0 as *mut std::result::Result<PathBuf, String>) };
+            job_done(hwnd, wp.0 != 0, *res);
         }
         WM_CLOSE => {
             if may_discard(hwnd) {
+                // Une retouche toute fraîche doit finir dans le presse-papiers.
+                let late = with(hwnd, |e| e.pic().is_some_and(|p| p.copied != p.ink.revision));
+                if late == Some(true) && settings::get().auto_copy {
+                    let _ = copy_picture(hwnd);
+                }
+                replace(hwnd, Content::Empty);
                 let _ = unsafe { DestroyWindow(hwnd) };
             }
         }
@@ -1367,12 +1803,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             OPEN.lock().unwrap().retain(|h| *h != hwnd.0 as isize);
             let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut Editor;
             if !ptr.is_null() {
-                let e = Box::from_raw(ptr);
-                let s = crate::settings::get();
-                let st = e.style;
-                if (s.color, s.marker, s.width) != (st.color, st.marker, st.width) {
-                    crate::settings::change(|s| (s.color, s.marker, s.width) = (st.color, st.marker, st.width));
-                }
+                drop(Box::from_raw(ptr));
             }
         },
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
@@ -1393,7 +1824,7 @@ pub mod tests {
         let g = Gfx::new(base.dc);
         g.fill(R::new(200, 120, 1300, 700), 0xFFFFFFFF);
         for i in 0..14 {
-            g.text("Texte d'exemple 1234 5678, ligne confidentielle", 230.0, 140.0 + i as f32 * 38.0, Font::Ui, 22.0, 0xFF222222);
+            g.text("Contact : jean@exemple.fr ou 06 12 34 56 78", 230.0, 140.0 + i as f32 * 38.0, Font::Ui, 22.0, 0xFF222222);
         }
         drop(g);
         base
@@ -1405,9 +1836,9 @@ pub mod tests {
         std::fs::write(dir.join(name), crate::output::encode_png(img).unwrap()).unwrap();
     }
 
-    fn editor(size: Pt, dark: bool, img: bool) -> Editor {
-        let style = Style { color: 0, marker: 2, width: 4.0 };
-        let mut e = Editor::new(size, 1.25, dark, style, Snip::Rect, 0).unwrap();
+    fn editor(size: Pt, img: bool) -> Editor {
+        let mut e = Editor::new(size, 1.0).unwrap();
+        e.theme = Theme::new(true);
         if img {
             e.set_image(&sample().to_image()).unwrap();
         }
@@ -1418,157 +1849,162 @@ pub mod tests {
         let m = e.map().unwrap();
         let c = |p: Pt| {
             let q = m.to_client(p);
-            ((q.0 + m.z / 2.0) as i32, (q.1 + m.z / 2.0) as i32)
+            (q.0 as i32, q.1 as i32)
         };
-        let (a, b) = (c(a), c(b));
-        e.mouse_down(a);
-        e.mouse_move(((a.0 + b.0) / 2, (a.1 + b.1) / 2 + 5), false);
-        e.mouse_move(b, false);
+        e.mouse_move(c(a), false);
+        assert_eq!(e.mouse_down(c(a), false), None);
+        e.mouse_move(c(b), false);
         e.mouse_up();
     }
     fn click(e: &mut Editor, c: Cmd) -> Option<Cmd> {
         let r = e.button(c).unwrap_or_else(|| panic!("{c:?} absent"));
-        let p = ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
+        let p = (r.x0 + 5, r.y0 + 5);
         e.mouse_move(p, false);
-        let out = e.mouse_down(p);
+        let res = e.mouse_down(p, false);
         e.mouse_up();
-        out
+        res
     }
 
     #[test]
-    fn fenetre_vide() {
-        for (dark, name) in [(true, "2-vide-sombre.png"), (false, "2-vide-clair.png")] {
-            let mut e = editor((760, 280), dark, false);
-            assert_eq!(click(&mut e, Cmd::New), Some(Cmd::New));
-            assert_eq!(e.key(b'S' as u16, true, false), None);
-            assert!(e.flatten().is_none());
-            dump(name, &e.paint().to_image());
-        }
+    fn fenetre_vide_aux_memes_positions() {
+        let mut e = editor((500, 201), false);
+        let mid = |c: Cmd| e.button(c).map(|r| (r.x0 + r.x1) / 2).unwrap();
+        assert_eq!(e.button(Cmd::New).unwrap(), R::new(16, 8, 120, 40));
+        assert_eq!([Cmd::Photo, Cmd::Mode, Cmd::Delay].map(mid), [155, 246, 306]);
+        assert_eq!(mid(Cmd::More), 476);
+        dump("2-vide.png", &e.paint().to_image());
+        assert_eq!(click(&mut e, Cmd::Video), None);
+        assert!(e.video_mode);
+        dump("2-vide-video.png", &e.paint().to_image());
+        assert_eq!(click(&mut e, Cmd::New), Some(Cmd::New));
     }
 
     #[test]
     fn annotations_annuler_et_rendu() {
-        let mut e = editor((1500, 950), true, true);
-        let clean = e.flatten().unwrap().px;
-        for (tool, a, b) in [
-            (Tool::Pen, (900, 150), (1200, 200)),
-            (Tool::Marker, (230, 200), (700, 192)),
-            (Tool::Pixelate, (225, 440), (750, 560)),
-        ] {
-            click(&mut e, Cmd::Tool(tool));
-            drag(&mut e, a, b);
+        let mut e = editor((1184, 760), true);
+        click(&mut e, Cmd::Tool(Tool::Pen));
+        drag(&mut e, (300, 800), (600, 800));
+        click(&mut e, Cmd::Tool(Tool::Marker));
+        drag(&mut e, (230, 190), (700, 190));
+        click(&mut e, Cmd::Shapes);
+        click(&mut e, Cmd::Tool(Tool::Arrow));
+        drag(&mut e, (900, 600), (1200, 300));
+        dump("3-editeur.png", &e.paint().to_image());
+        let base = sample().to_image();
+        let at = |img: &Image, x: i32, y: i32| img.px[(y * img.w + x) as usize];
+        let img = e.flatten().unwrap();
+        assert_eq!(at(&img, 450, 800), e.kit.style.pen & 0xFFFFFF);
+        assert_ne!(at(&img, 1050, 450), at(&base, 1050, 450));
+        for _ in 0..3 {
+            click(&mut e, Cmd::Undo);
         }
-        for (tool, a, b) in [
-            (Tool::Line, (800, 250), (1200, 260)),
-            (Tool::Arrow, (1200, 450), (800, 330)),
-            (Tool::Rect, (220, 290), (740, 330)),
-            (Tool::Ellipse, (850, 480), (1250, 640)),
-        ] {
-            e.set_tool(tool);
-            drag(&mut e, a, b);
-        }
-        click(&mut e, Cmd::Tool(Tool::Text));
-        drag(&mut e, (960, 555), (960, 555));
-        "Été 2026".encode_utf16().for_each(|u| e.char(u));
-        assert_eq!(e.key(b'P' as u16, false, false), None);
-        assert!(e.pic.as_ref().unwrap().typing);
-        click(&mut e, Cmd::Tool(Tool::Step));
-        drag(&mut e, (180, 310), (180, 310));
-        drag(&mut e, (180, 500), (180, 500));
-        assert!(e.unsaved());
-        assert_eq!(e.pic.as_ref().unwrap().state.shapes.len(), 10);
-        dump("3-editeur-sombre.png", &e.paint().to_image());
-        e.dark = false;
-        click(&mut e, Cmd::Style);
-        dump("4-editeur-clair.png", &e.paint().to_image());
-        dump("5-rendu.png", &e.flatten().unwrap());
-        // Les redessins partiels du tracé donnent la même image qu'un dessin complet.
-        let before = e.flatten().unwrap().px;
-        e.pic.as_ref().unwrap().compose_all();
-        assert!(before == e.flatten().unwrap().px);
-        for _ in 0..10 {
-            e.key(b'Z' as u16, true, false);
-        }
-        assert!(e.flatten().unwrap().px == clean);
-        e.key(b'Y' as u16, true, false);
-        assert_eq!(e.pic.as_ref().unwrap().state.shapes.len(), 1);
+        assert!(e.flatten().unwrap().px == base.px);
+        click(&mut e, Cmd::Redo);
+        assert_ne!(at(&e.flatten().unwrap(), 450, 800), at(&base, 450, 800));
+    }
+
+    #[test]
+    fn forme_deplacee_redimensionnee_supprimee() {
+        let mut e = editor((1184, 760), true);
+        click(&mut e, Cmd::Shapes);
+        click(&mut e, Cmd::Tool(Tool::Rect));
+        drag(&mut e, (300, 760), (500, 860));
+        let frame = |e: &Editor| e.pic_ref().unwrap().ink.selected_shape().map(|s| s.frame());
+        let a = frame(&e).unwrap();
+        drag(&mut e, (a.x0, 800), (a.x0 + 100, 780));
+        let b = frame(&e).unwrap();
+        // La poignée du milieu gauche redimensionne sans déplacer le bord droit.
+        assert_eq!(b.x1, a.x1);
+        assert!((95..=105).contains(&(b.x0 - a.x0)), "{a:?} {b:?}");
+        drag(&mut e, ((b.x0 + b.x1) / 2 + 30, 800), ((b.x0 + b.x1) / 2 + 130, 700));
+        let c = frame(&e).unwrap();
+        assert_eq!((c.w(), c.h()), (b.w(), b.h()));
+        assert!(c.x0 > b.x0 + 90 && c.y0 < b.y0 - 90);
+        e.key(VK_DELETE, false);
+        assert!(e.flatten().unwrap().px == sample().to_image().px);
     }
 
     #[test]
     fn gomme() {
-        let mut e = editor((1500, 950), true, true);
-        for (t, y) in [(Tool::Line, 200), (Tool::Line, 300), (Tool::Line, 600)] {
-            e.set_tool(t);
-            drag(&mut e, (300, y), (900, y));
-        }
-        e.set_tool(Tool::Eraser);
-        drag(&mut e, (600, 100), (600, 400));
-        let n = |e: &Editor| e.pic.as_ref().unwrap().state.shapes.len();
-        assert_eq!(n(&e), 1);
-        // Un geste de gomme s'annule d'un coup.
-        e.key(b'Z' as u16, true, false);
-        assert_eq!(n(&e), 3);
+        let mut e = editor((1184, 760), true);
+        click(&mut e, Cmd::Tool(Tool::Pen));
+        drag(&mut e, (300, 800), (600, 800));
+        drag(&mut e, (300, 850), (600, 850));
+        click(&mut e, Cmd::Tool(Tool::Eraser));
+        drag(&mut e, (450, 740), (450, 890));
+        let base = sample().to_image();
+        assert!(e.flatten().unwrap().px == base.px);
+        click(&mut e, Cmd::Undo);
+        assert!(e.flatten().unwrap().px != base.px);
     }
 
     #[test]
     fn rogner_et_annuler() {
-        let mut e = editor((1500, 950), true, true);
+        let mut e = editor((1184, 760), true);
         click(&mut e, Cmd::Crop);
-        drag(&mut e, (0, 0), (200, 100));
-        drag(&mut e, (1599, 899), (1300, 700));
-        dump("6-rogner.png", &e.paint().to_image());
-        click(&mut e, Cmd::CropOk);
+        drag(&mut e, (2, 2), (400, 300));
+        dump("3-rogner.png", &e.paint().to_image());
+        assert_eq!(click(&mut e, Cmd::Apply), None);
         let img = e.flatten().unwrap();
-        assert!((img.w - 1100).abs() <= 4 && (img.h - 600).abs() <= 4, "{}x{}", img.w, img.h);
-        e.key(b'Z' as u16, true, false);
+        assert!((1195..=1205).contains(&img.w) && (595..=605).contains(&img.h), "{}x{}", img.w, img.h);
+        click(&mut e, Cmd::Undo);
         assert_eq!(e.flatten().unwrap().w, 1600);
         click(&mut e, Cmd::Crop);
-        drag(&mut e, (0, 0), (200, 100));
-        e.key(VK_ESCAPE.0, false, false);
+        click(&mut e, Cmd::Dismiss);
         assert_eq!(e.flatten().unwrap().w, 1600);
     }
 
     #[test]
     fn zoom_garde_le_point_sous_le_curseur() {
-        let mut e = editor((1500, 950), true, true);
-        e.mouse_move((700, 500), false);
-        for _ in 0..8 {
-            e.zoom_at(true);
-        }
-        let a = e.map().unwrap().to_image((700, 500));
-        e.zoom_at(true);
-        let m = e.map().unwrap();
-        let b = m.to_image((700, 500));
-        assert!((a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1);
-        e.paint();
-        e.wheel(120.0 * 1000.0, false, false);
-        assert!(e.map().unwrap().oy <= e.canvas().y0 as f32 + 60.0);
-        e.key(b'0' as u16, true, false);
-        assert!(e.map().unwrap().z < 1.0);
+        let mut e = editor((1184, 760), true);
+        let at = (700, 400);
+        e.mouse_move(at, false);
+        e.wheel(120.0, true, false);
+        e.wheel(120.0, true, false);
+        e.wheel(120.0, true, false);
+        e.wheel(120.0, true, false);
+        let before = e.map().unwrap().to_image(at);
+        e.wheel(240.0, true, false);
+        let after = e.map().unwrap().to_image(at);
+        assert!((before.0 - after.0).abs() <= 1 && (before.1 - after.1).abs() <= 1, "{before:?} {after:?}");
+        dump("3-zoom.png", &e.paint().to_image());
     }
 
     #[test]
-    fn epaisseur_et_couleur() {
-        let mut e = editor((1500, 950), true, true);
-        click(&mut e, Cmd::Tool(Tool::Marker));
-        click(&mut e, Cmd::Tool(Tool::Marker));
-        let (_, dots, track) = e.flyout_rects().unwrap();
-        e.mouse_down((dots[4].x0 + 5, dots[4].y0 + 5));
-        assert_eq!((e.style.marker, e.style.color), (4, 0));
-        e.mouse_down((track.x0, track.y0 + 5));
-        e.mouse_move((track.x1 + 50, track.y0), false);
-        e.mouse_up();
-        assert_eq!(e.style.width, MAX_WIDTH);
+    fn texte_et_masquage() {
+        let mut e = editor((1184, 760), true);
+        if windows::Media::Ocr::OcrEngine::TryCreateFromUserProfileLanguages().is_err() {
+            return;
+        }
+        assert_eq!(click(&mut e, Cmd::Scan), Some(Cmd::Scan));
+        assert!(!e.pic_ref().unwrap().text.as_ref().unwrap().words.is_empty());
+        dump("3-texte.png", &e.paint().to_image());
+        assert_eq!(click(&mut e, Cmd::Redact), None);
+        assert!(e.pic_ref().unwrap().ink.has(Tool::Redact));
+        dump("3-masque.png", &e.paint().to_image());
     }
 
     #[test]
-    fn fenetre_etroite_sur_deux_lignes() {
-        let e = editor((650, 500), true, true);
-        let (buttons, _) = e.layout();
-        for (i, a) in buttons.iter().enumerate() {
-            assert!(a.1.x0 >= 0 && a.1.x1 <= 650, "{:?}", a);
-            assert!(buttons[i + 1..].iter().all(|b| a.1.intersect(&b.1).is_empty()), "{:?}", a);
-        }
-        dump("7-etroit.png", &e.paint().to_image());
+    fn page_des_parametres() {
+        let mut e = editor((1168, 751), false);
+        e.run(Cmd::Settings);
+        dump("4-parametres.png", &e.paint().to_image());
+        e.wheel(-9000.0, false, false);
+        assert!(e.scroll > 0 && e.scroll == e.max_scroll());
+        dump("4-parametres-bas.png", &e.paint().to_image());
+        let i = rows().iter().position(|r| matches!(r, Row::Button(.., Do::Theme))).unwrap();
+        assert_eq!(click(&mut e, Cmd::Row(i)), Some(Cmd::Row(i)));
+        assert_eq!(e.key(VK_ESCAPE, false), None);
+        assert!(!e.settings);
+    }
+
+    #[test]
+    fn fenetre_etroite() {
+        let mut e = editor((620, 500), true);
+        let c = e.canvas();
+        assert!(e.button(Cmd::Tool(Tool::Pen)).unwrap().y0 >= c.y1);
+        dump("3-etroit.png", &e.paint().to_image());
+        e.theme = Theme::new(false);
+        dump("3-etroit-clair.png", &e.paint().to_image());
     }
 }

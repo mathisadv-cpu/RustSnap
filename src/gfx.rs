@@ -161,7 +161,7 @@ pub fn init() {
 #[derive(Clone, Copy)]
 pub enum Font {
     Ui,
-    Bold,
+    Semi,
     Icons,
 }
 
@@ -234,6 +234,35 @@ impl Gfx {
             GdipFillRectangle(self.g, b, r.x0 as f32, r.y0 as f32, r.w() as f32, r.h() as f32);
         });
     }
+    /// Remplit `area` sauf les rectangles arrondis donnés.
+    pub fn fill_around(&self, area: R, holes: &[R], radius: f32, argb: u32) {
+        unsafe {
+            let mut region = std::ptr::null_mut();
+            let rect = Rect { X: area.x0, Y: area.y0, Width: area.w(), Height: area.h() };
+            GdipCreateRegionRectI(&rect, &mut region);
+            for h in holes.iter().filter(|h| !h.is_empty()) {
+                self.round_path(*h, 0.0, radius, |p| {
+                    GdipCombineRegionPath(region, p, CombineModeExclude);
+                });
+            }
+            self.brush(argb, |b| {
+                GdipFillRegion(self.g, b, region);
+            });
+            GdipDeleteRegion(region);
+        }
+    }
+    /// Repeint une zone avec la couleur déjà présente dans son coin.
+    pub fn erase(&self, r: R) {
+        self.flush();
+        let mut dc = HDC::default();
+        let c = unsafe {
+            GdipGetDC(self.g, &mut dc);
+            let c = GetPixel(dc, r.x1 - 1, r.y1 - 1).0;
+            GdipReleaseDC(self.g, dc);
+            c
+        };
+        self.fill(r, 0xFF000000 | (c & 255) << 16 | (c & 0xFF00) | c >> 16 & 255);
+    }
     /// Contour dessiné à l'extérieur de `r`.
     pub fn frame(&self, r: R, argb: u32, t: i32) {
         self.fill(R::new(r.x0 - t, r.y0 - t, r.x1 + t, r.y0), argb);
@@ -256,9 +285,11 @@ impl Gfx {
             GdipFillEllipse(self.g, b, cx - r, cy - r, 2.0 * r, 2.0 * r);
         });
     }
-    pub fn round(&self, r: R, radius: f32, argb: u32) {
-        let (x, y, w, h, d) = (r.x0 as f32, r.y0 as f32, r.w() as f32, r.h() as f32, radius * 2.0);
-        self.brush(argb, |b| unsafe {
+    fn round_path(&self, r: R, inset: f32, radius: f32, f: impl FnOnce(*mut GpPath)) {
+        let (x, y) = (r.x0 as f32 + inset, r.y0 as f32 + inset);
+        let (w, h) = (r.w() as f32 - 2.0 * inset, r.h() as f32 - 2.0 * inset);
+        let d = (radius * 2.0).min(w).min(h).max(0.1);
+        unsafe {
             let mut path = std::ptr::null_mut();
             GdipCreatePath(FillModeAlternate, &mut path);
             GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
@@ -266,15 +297,54 @@ impl Gfx {
             GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
             GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
             GdipClosePathFigure(path);
-            GdipFillPath(self.g, b, path);
+            f(path);
             GdipDeletePath(path);
+        }
+    }
+    pub fn round(&self, r: R, radius: f32, argb: u32) {
+        self.round_path(r, 0.0, radius, |path| {
+            self.brush(argb, |b| unsafe {
+                GdipFillPath(self.g, b, path);
+            })
         });
+    }
+    /// Contour arrondi d'un pixel, dessiné à l'intérieur de `r`.
+    pub fn round_line(&self, r: R, radius: f32, argb: u32) {
+        self.round_path(r, 0.5, radius, |path| {
+            self.pen(argb, 1.0, false, |p| unsafe {
+                GdipDrawPath(self.g, p, path);
+            })
+        });
+    }
+    /// Cadre en pointillés, juste à l'extérieur de `r`.
+    pub fn dashed(&self, r: R, argb: u32) {
+        self.pen(argb, 1.0, false, |p| unsafe {
+            GdipSetPenDashStyle(p, DashStyleCustom);
+            GdipSetPenDashArray(p, [4.0f32, 3.0].as_ptr(), 2);
+            GdipDrawRectangle(self.g, p, r.x0 as f32 - 0.5, r.y0 as f32 - 0.5, r.w() as f32 + 1.0, r.h() as f32 + 1.0);
+        });
+    }
+    pub fn fill_ellipse(&self, x: f32, y: f32, w: f32, h: f32, argb: u32) {
+        self.brush(argb, |b| unsafe {
+            GdipFillEllipse(self.g, b, x, y, w, h);
+        });
+    }
+    /// Pixels ARGB prémultipliés, mis à l'échelle de la zone donnée.
+    pub fn picture(&self, px: &[u32], w: i32, h: i32, to: (f32, f32, f32, f32)) {
+        const PARGB: i32 = 0xE200B;
+        unsafe {
+            let mut bmp = std::ptr::null_mut();
+            GdipCreateBitmapFromScan0(w, h, w * 4, PARGB, Some(px.as_ptr().cast()), &mut bmp);
+            GdipSetInterpolationMode(self.g, InterpolationModeHighQualityBicubic);
+            GdipDrawImageRect(self.g, bmp.cast(), to.0, to.1, to.2, to.3);
+            GdipDisposeImage(bmp.cast());
+        }
     }
     fn font(&self, font: Font, size: f32, f: impl FnOnce(*mut GpFont)) {
         unsafe {
             let (name, style) = match font {
                 Font::Ui => (w!("Segoe UI"), 0),
-                Font::Bold => (w!("Segoe UI"), 1),
+                Font::Semi => (w!("Segoe UI Semibold"), 0),
                 Font::Icons => (w!("Segoe Fluent Icons"), 0),
             };
             let (mut family, mut handle) = (std::ptr::null_mut(), std::ptr::null_mut());
@@ -315,9 +385,16 @@ impl Gfx {
     }
 }
 
+/// Largeur d'un texte, sans surface de dessin sous la main.
+pub fn text_width(s: &str, font: Font, size: f32) -> f32 {
+    thread_local!(static SCRATCH: Option<Dib> = Dib::new(1, 1).ok());
+    SCRATCH.with(|d| d.as_ref().map_or(0.0, |d| Gfx::new(d.dc).measure(s, font, size).0))
+}
+
 impl Drop for Gfx {
     fn drop(&mut self) {
         unsafe {
+            GdipDeleteStringFormat(self.fmt);
             GdipDeleteGraphics(self.g);
         }
     }

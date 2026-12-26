@@ -1,4 +1,4 @@
-//! Interception d'Impr écran et de Win+Maj+S avant Windows.
+//! Interception d'Impr écran et de Win+Maj+S, R et T avant Windows.
 //! Un RegisterHotKey ne suffit pas : ces raccourcis sont déjà pris par l'Outil Capture.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -8,8 +8,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
 /// Touches dont l'appui a été absorbé : leur relâchement doit l'être aussi.
-static ATE_S: AtomicBool = AtomicBool::new(false);
-static ATE_PRINT: AtomicBool = AtomicBool::new(false);
+static ATE: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 
 /// Le crochet vit dans son propre thread pour ne jamais ralentir le clavier.
 pub fn start() {
@@ -47,11 +46,9 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 
 /// Renvoie `true` si la touche doit être absorbée.
 fn handle(info: &KBDLLHOOKSTRUCT, down: bool) -> bool {
-    let print = info.vkCode == VK_SNAPSHOT.0 as u32;
-    if !print && info.vkCode != b'S' as u32 {
-        return false;
-    }
-    let ate = if print { &ATE_PRINT } else { &ATE_S };
+    let keys = [VK_SNAPSHOT, VK_S, VK_R, VK_T];
+    let Some(key) = keys.iter().position(|k| k.0 as u32 == info.vkCode) else { return false };
+    let ate = &ATE[key];
     if !down {
         return ate.swap(false, Relaxed);
     }
@@ -61,11 +58,13 @@ fn handle(info: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     let win = held(VK_LWIN) || held(VK_RWIN);
     let alt = info.flags.0 & LLKHF_ALTDOWN.0 != 0;
     let (ctrl, shift) = (held(VK_CONTROL), held(VK_SHIFT));
-    let mode = match (print, win, ctrl, alt, shift) {
-        (true, false, false, false, false) => crate::Mode::Region,
-        (true, false, true, false, false) => crate::Mode::Screen,
-        (true, false, false, true, false) => crate::Mode::Window,
-        (false, true, false, false, true) => crate::Mode::Region,
+    let mode = match (key, win, ctrl, alt, shift) {
+        (0, false, false, false, false) => crate::Mode::Region,
+        (0, false, true, false, false) => crate::Mode::Screen,
+        (0, false, false, true, false) => crate::Mode::Window,
+        (1, true, false, false, true) => crate::Mode::Region,
+        (2, true, false, false, true) => crate::Mode::Record,
+        (3, true, false, false, true) => crate::Mode::Text,
         _ => return false,
     };
     if !ENABLED.load(Relaxed) {
