@@ -35,6 +35,8 @@ Les exécutables ne sont pas signés : au premier lancement, SmartScreen peut af
 
 ## Raccourcis
 
+Tous se changent dans les Paramètres, section « Raccourcis » : cliquez sur « Modifier », puis appuyez sur les touches voulues. Voici ceux d'origine.
+
 | Touches | Action |
 | --- | --- |
 | `Impr écran` ou `Win+Maj+S` | Ouvrir la barre de capture |
@@ -93,8 +95,8 @@ ISCC.exe installer\rustsnap.iss   # installateur, avec Inno Setup 6
 Pour publier une version, changez `version` dans `Cargo.toml`, validez, puis poussez le tag correspondant. GitHub Actions compile l'application et l'installateur, puis publie la release :
 
 ```powershell
-git tag v2.2.1
-git push origin main v2.2.1
+git tag v2.3.1
+git push origin main v2.3.1
 ```
 
 Licence MIT. Les icônes viennent de [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) de Microsoft, aussi sous licence MIT ([texte](assets/LICENCE-fluent.txt)).

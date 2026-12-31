@@ -1,5 +1,6 @@
 //! Thème, icônes et barres d'outils communes à tous les écrans.
 
+use std::borrow::Cow;
 use crate::gfx::{Font, Gfx, Pt, R, text_width};
 use crate::icons::{self as art, Art};
 use crate::shapes::NONE;
@@ -254,7 +255,7 @@ pub struct Btn<C> {
     /// Petit chevron sous l'icône : un second clic ouvre les réglages.
     pub more: bool,
     pub enabled: bool,
-    pub tip: &'static str,
+    pub tip: Cow<'static, str>,
 }
 
 /// Rangée de boutons posés de gauche à droite.
@@ -275,23 +276,23 @@ impl<C: Copy + PartialEq> Bar<C> {
     pub fn new(x: f32, y: f32, s: f32) -> Bar<C> {
         Bar { btns: vec![], seps: vec![], segment: None, panel: None, x, y, s }
     }
-    fn push(&mut self, id: C, w: f32, icon: Option<Icon>, tip: &'static str) -> &mut Btn<C> {
+    fn push(&mut self, id: C, w: f32, icon: Option<Icon>, tip: impl Into<Cow<'static, str>>) -> &mut Btn<C> {
         let (x, y) = (self.x.round() as i32, self.y.round() as i32);
         let r = R::xywh(x, y, (w * self.s).round() as i32, (32.0 * self.s).round() as i32);
         self.x += (w + 8.0) * self.s;
-        let btn = Btn { id, r, icon, text: String::new(), chevron: false, look: Look::Plain, on: false, more: false, enabled: true, tip };
+        let btn = Btn { id, r, icon, text: String::new(), chevron: false, look: Look::Plain, on: false, more: false, enabled: true, tip: tip.into() };
         self.btns.push(btn);
         self.btns.last_mut().unwrap()
     }
-    pub fn icon(&mut self, id: C, icon: Icon, tip: &'static str) -> &mut Btn<C> {
+    pub fn icon(&mut self, id: C, icon: Icon, tip: impl Into<Cow<'static, str>>) -> &mut Btn<C> {
         self.push(id, 32.0, Some(icon), tip)
     }
-    pub fn dropdown(&mut self, id: C, icon: Icon, tip: &'static str) -> &mut Btn<C> {
+    pub fn dropdown(&mut self, id: C, icon: Icon, tip: impl Into<Cow<'static, str>>) -> &mut Btn<C> {
         let b = self.push(id, 52.0, Some(icon), tip);
         b.chevron = true;
         b
     }
-    pub fn label(&mut self, id: C, icon: Option<Icon>, text: &str, chevron: bool, tip: &'static str) -> &mut Btn<C> {
+    pub fn label(&mut self, id: C, icon: Option<Icon>, text: &str, chevron: bool, tip: impl Into<Cow<'static, str>>) -> &mut Btn<C> {
         let text_w = text_width(text, Font::Ui, TEXT);
         let w = 24.0 + text_w + if icon.is_some() { 24.0 } else { 0.0 } + if chevron { 18.0 } else { 0.0 };
         let b = self.push(id, w, icon, tip);
@@ -418,8 +419,8 @@ impl<C: Copy + PartialEq> Bar<C> {
     pub fn tip(&self, g: &Gfx, t: &Theme, hover: Option<C>, within: &R) {
         if let Some(b) = hover.and_then(|h| self.find(h)).filter(|b| !b.tip.is_empty()) {
             let s = self.s;
-            let w = (g.measure(b.tip, Font::Ui, 12.0 * s).0 + 18.0 * s) as i32;
-            tooltip(g, t, b.tip, ((b.r.x0 + b.r.x1 - w) / 2, b.r.y1 + (12.0 * s) as i32), s, within);
+            let w = (g.measure(&b.tip, Font::Ui, 12.0 * s).0 + 18.0 * s) as i32;
+            tooltip(g, t, &b.tip, ((b.r.x0 + b.r.x1 - w) / 2, b.r.y1 + (12.0 * s) as i32), s, within);
         }
     }
 }

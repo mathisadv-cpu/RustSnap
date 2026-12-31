@@ -1,14 +1,37 @@
-//! Interception d'Impr écran et de Win+Maj+S, R, T et I avant Windows.
-//! Un RegisterHotKey ne suffit pas : ces raccourcis sont déjà pris par l'Outil Capture.
+//! Interception des raccourcis de RustSnap avant Windows.
+//! Un RegisterHotKey ne suffit pas : ces raccourcis sont souvent pris par l'Outil Capture.
 
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use crate::keys::{self, ALT, COUNT, CTRL, Combo, SHIFT, WIN};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use windows::Win32::Foundation::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
 /// Touches dont l'appui a été absorbé : leur relâchement doit l'être aussi.
-static ATE: [AtomicBool; 5] = [const { AtomicBool::new(false) }; 5];
+static ATE: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+/// Copie des réglages, lisible sans verrou depuis le crochet.
+pub static KEYS: [AtomicU32; COUNT] = [const { AtomicU32::new(0) }; COUNT];
+
+/// Combinaison choisie pendant l'écoute (wParam), envoyée à la fenêtre des paramètres.
+pub const WM_KEYS: u32 = WM_APP + 22;
+/// Fenêtre qui attend un nouveau raccourci, et numéro de celui-ci.
+static LISTENER: AtomicIsize = AtomicIsize::new(0);
+static SLOT: AtomicUsize = AtomicUsize::new(0);
+
+pub fn listen(hwnd: HWND, slot: usize) {
+    SLOT.store(slot, Relaxed);
+    LISTENER.store(hwnd.0 as isize, Relaxed);
+}
+pub fn listening() -> Option<usize> {
+    (LISTENER.load(Relaxed) != 0).then(|| SLOT.load(Relaxed))
+}
+/// Arrête l'écoute et renvoie le raccourci qui était attendu.
+pub fn stop_listening() -> Option<usize> {
+    let was = listening();
+    LISTENER.store(0, Relaxed);
+    was
+}
 
 /// Le crochet vit dans son propre thread pour ne jamais ralentir le clavier.
 pub fn start() {
@@ -44,35 +67,47 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { CallNextHookEx(None, code, wp, lp) }
 }
 
+/// Combinaison formée par cette touche et les modificateurs tenus.
+/// `None` avec AltGr, que Windows présente comme Ctrl + Alt et qui sert à écrire.
+pub fn combo(vk: u32) -> Option<Combo> {
+    let (ctrl, alt) = (held(VK_CONTROL), held(VK_MENU));
+    if ctrl && alt && held(VK_RMENU) {
+        return None;
+    }
+    let mods = [(ctrl, CTRL), (alt, ALT), (held(VK_SHIFT), SHIFT), (held(VK_LWIN) || held(VK_RWIN), WIN)];
+    Some(mods.iter().filter(|m| m.0).fold(vk & 0xFF, |c, m| c | m.1))
+}
+
 /// Renvoie `true` si la touche doit être absorbée.
 fn handle(info: &KBDLLHOOKSTRUCT, down: bool) -> bool {
-    let keys = [VK_SNAPSHOT, VK_S, VK_R, VK_T, VK_I];
-    let Some(key) = keys.iter().position(|k| k.0 as u32 == info.vkCode) else { return false };
-    let ate = &ATE[key];
+    let vk = info.vkCode & 0xFF;
+    if keys::is_modifier(vk) {
+        return false;
+    }
+    let ate = &ATE[vk as usize];
     if !down {
         return ate.swap(false, Relaxed);
     }
     if ate.load(Relaxed) {
         return true; // Répétition automatique.
     }
-    let win = held(VK_LWIN) || held(VK_RWIN);
-    let alt = info.flags.0 & LLKHF_ALTDOWN.0 != 0;
-    let (ctrl, shift) = (held(VK_CONTROL), held(VK_SHIFT));
-    let mode = match (key, win, ctrl, alt, shift) {
-        (0, false, false, false, false) => crate::Mode::Region,
-        (0, false, true, false, false) => crate::Mode::Screen,
-        (0, false, false, true, false) => crate::Mode::Window,
-        (1, true, false, false, true) => crate::Mode::Region,
-        (2, true, false, false, true) => crate::Mode::Record,
-        (3, true, false, false, true) => crate::Mode::Text,
-        (4, true, false, false, true) => crate::Mode::Image,
-        _ => return false,
-    };
-    if !ENABLED.load(Relaxed) {
+    let listener = LISTENER.load(Relaxed);
+    if listener != 0 && unsafe { GetForegroundWindow() }.0 as isize == listener {
+        ate.store(true, Relaxed);
+        neutral_key();
+        // 0 : combinaison refusée d'emblée (AltGr).
+        let c = combo(vk).unwrap_or(0) as usize;
+        let _ = unsafe { PostMessageW(Some(HWND(listener as *mut _)), WM_KEYS, WPARAM(c), LPARAM(0)) };
+        return true;
+    }
+    // La plupart des frappes s'arrêtent ici, sans interroger l'état du clavier.
+    if !ENABLED.load(Relaxed) || !KEYS.iter().any(|k| k.load(Relaxed) & 0xFF == vk) {
         return false;
     }
+    let Some(c) = combo(vk) else { return false };
+    let Some(slot) = KEYS.iter().position(|k| k.load(Relaxed) == c) else { return false };
     ate.store(true, Relaxed);
     neutral_key();
-    crate::request_capture(mode);
+    crate::request_capture(keys::ACTIONS[slot].0);
     true
 }

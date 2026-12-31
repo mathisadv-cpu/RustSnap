@@ -41,15 +41,15 @@ pub enum Mark {
 pub struct Item {
     pub icon: Option<Icon>,
     pub text: String,
-    pub hint: &'static str,
+    pub hint: String,
     pub mark: Mark,
     pub enabled: bool,
     /// Trait de séparation au-dessus.
     pub split: bool,
 }
 
-pub fn item(icon: Option<Icon>, text: &str, hint: &'static str) -> Item {
-    Item { icon, text: text.into(), hint, mark: Mark::None, enabled: true, split: false }
+pub fn item(icon: Option<Icon>, text: &str, hint: impl Into<String>) -> Item {
+    Item { icon, text: text.into(), hint: hint.into(), mark: Mark::None, enabled: true, split: false }
 }
 impl Item {
     pub fn mark(mut self, m: Mark) -> Item {
@@ -79,7 +79,7 @@ impl Menu {
     pub fn new(items: Vec<Item>, s: f32) -> Menu {
         let list = items.iter().any(|i| i.mark == Mark::Current);
         let w = items.iter().map(|i| {
-            let hint = if i.hint.is_empty() { 0.0 } else { 30.0 + text_width(i.hint, Font::Ui, 12.0) };
+            let hint = if i.hint.is_empty() { 0.0 } else { 30.0 + text_width(&i.hint, Font::Ui, 12.0) };
             text_width(&i.text, Font::Ui, TEXT) + hint
         });
         let lead = if items.iter().any(|i| i.icon.is_some() || matches!(i.mark, Mark::Check(_))) { 38.0 } else { 16.0 };
@@ -134,8 +134,8 @@ impl Popup for Menu {
             let h = g.measure(&it.text, Font::Ui, TEXT * s).1;
             g.text(&it.text, if icons { 40.0 } else { 16.0 } * s, cy - h / 2.0, Font::Ui, TEXT * s, ink);
             if !it.hint.is_empty() {
-                let (w, h) = g.measure(it.hint, Font::Ui, 12.0 * s);
-                g.text(it.hint, (self.w - 14.0) * s - w, cy - h / 2.0, Font::Ui, 12.0 * s, t.soft);
+                let (w, h) = g.measure(&it.hint, Font::Ui, 12.0 * s);
+                g.text(&it.hint, (self.w - 14.0) * s - w, cy - h / 2.0, Font::Ui, 12.0 * s, t.soft);
             }
         }
     }

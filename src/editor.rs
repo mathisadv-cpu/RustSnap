@@ -8,6 +8,7 @@ use crate::output::{self, Ask};
 use crate::popup::{self, Mark, Palette, Place, item};
 use crate::record::clock;
 use crate::settings::{self, Settings};
+use crate::{Mode, hook, keys};
 use crate::shapes::{COLORS, Shape, Tool};
 use crate::tools::*;
 use crate::ui::{Bar, Icon, Look, TEXT, Theme, draw_icon, glyph, shade};
@@ -124,6 +125,9 @@ enum Do {
     VideoFolder,
     OpenVideoFolder,
     BorderStyle,
+    /// Changer le raccourci de ce numéro.
+    Keys(usize),
+    ResetKeys,
     Theme,
     CheckUpdate,
     Install,
@@ -207,7 +211,23 @@ fn rows() -> Vec<Row> {
         Row::Toggle(glyph::MIC, "Inclure l'entrée du microphone par défaut", "", Opt::Mic),
         Row::Toggle(glyph::SPEAKER, "Inclure l'audio système par défaut", "", Opt::SystemAudio),
         Row::Title("Raccourcis"),
-        Row::Toggle(glyph::KEYBOARD, "Utiliser les raccourcis de Windows avec RustSnap", "Impr écran, Win + Maj + S, Win + Maj + R, T et I", Opt::Hotkeys),
+        Row::Toggle(glyph::KEYBOARD, "Utiliser les raccourcis clavier", "Ils passent avant ceux de Windows et des autres applications", Opt::Hotkeys),
+    ]);
+    if set.hotkeys {
+        let current = keys::all(&set.keys);
+        for (i, a) in keys::ACTIONS.iter().enumerate() {
+            let (sub, label) = if hook::listening() == Some(i) {
+                ("Appuyez sur les touches voulues (Suppr : aucun raccourci, Échap : annuler)".into(), "Annuler")
+            } else {
+                (keys::name(current[i]), "Modifier")
+            };
+            out.push(Row::Extra(a.1.into(), sub, label, Do::Keys(i)));
+        }
+        if current != keys::all(&[]) {
+            out.push(Row::Extra(String::new(), String::new(), "Rétablir les raccourcis d'origine", Do::ResetKeys));
+        }
+    }
+    out.extend([
         Row::Title("Apparence"),
         Row::Button(glyph::PAINT, "Thème d'application".into(), theme.into(), "Modifier", Do::Theme),
         Row::Title("À propos"),
@@ -337,8 +357,8 @@ impl Editor {
         delay.enabled = !self.video_mode;
         if matches!(self.content, Content::Empty) {
             left.sep();
-            left.icon(Cmd::TextMode, Icon::TextScan, "Extracteur de texte (Win + Maj + T)");
-            left.icon(Cmd::ImageMode, Icon::ImageScan, "Détecteur d'image (Win + Maj + I)");
+            left.icon(Cmd::TextMode, Icon::TextScan, keys::tip("Extracteur de texte", Mode::Text));
+            left.icon(Cmd::ImageMode, Icon::ImageScan, keys::tip("Détecteur d'image", Mode::Image));
         }
 
         let mut right = Bar::new(0.0, 8.0 * s, s);
@@ -815,17 +835,16 @@ impl Editor {
 
     fn draw_hint(&self, g: &Gfx) {
         let (s, t, c) = (self.scale, &self.theme, self.canvas());
-        let (key, what) = if self.video_mode { ("R", "un enregistrement") } else { ("S", "une capture") };
-        let end = format!(" pour démarrer {what}");
-        let parts = [
-            ("Appuyez sur ", Font::Ui),
-            ("⊞", Font::Semi),
-            (" + ", Font::Ui),
-            ("Maj", Font::Semi),
-            (" + ", Font::Ui),
-            (key, Font::Semi),
-            (end.as_str(), Font::Ui),
-        ];
+        let (mode, what) = if self.video_mode { (Mode::Record, "un enregistrement") } else { (Mode::Region, "une capture") };
+        let (combo, end) = (keys::hint(mode), format!(" pour démarrer {what}"));
+        let mut parts = vec![(if combo.is_empty() { "Cliquez sur « Nouveau »" } else { "Appuyez sur " }, Font::Ui)];
+        for (i, key) in combo.split(" + ").filter(|k| !k.is_empty()).enumerate() {
+            if i > 0 {
+                parts.push((" + ", Font::Ui));
+            }
+            parts.push((if key == "Win" { "⊞" } else { key }, Font::Semi));
+        }
+        parts.push((end.as_str(), Font::Ui));
         let logo = 14.0 * s;
         let width = |p: &(&str, Font)| if p.0 == "⊞" { logo } else { g.measure(p.0, p.1, TEXT * s).0 };
         let mut x = (c.w() as f32 - parts.iter().map(width).sum::<f32>()) / 2.0;
@@ -1405,7 +1424,31 @@ fn context_menu(hwnd: HWND, p: Pt) {
     }
 }
 
+/// Reçoit la combinaison tapée pendant l'écoute d'un raccourci.
+fn keys_typed(hwnd: HWND, c: keys::Combo) {
+    let Some(slot) = hook::listening() else { return };
+    let current = keys::all(&settings::get().keys);
+    let new = match c {
+        0 => return status(hwnd, "AltGr sert à écrire : utilisez Ctrl, Alt ou Win"),
+        0x1B => current[slot],
+        0x08 | 0x2E => 0,
+        _ => match keys::refusal(c, slot, &current) {
+            // L'écoute continue pour un autre essai.
+            Some(why) => return status(hwnd, &why),
+            None => c,
+        },
+    };
+    hook::stop_listening();
+    if new != current[slot] {
+        keys::set(slot, new);
+        crate::apply_hotkeys();
+        status(hwnd, "Raccourci modifié");
+    }
+    redraw(hwnd);
+}
+
 fn set_row(hwnd: HWND, i: usize, at: R, s: f32) {
+    let before = hook::stop_listening();
     let Some(row) = rows().into_iter().nth(i) else { return };
     let what = match row {
         Row::Toggle(.., o) => {
@@ -1436,6 +1479,14 @@ fn set_row(hwnd: HWND, i: usize, at: R, s: f32) {
             let mut p = Palette::new(COLORS.to_vec(), set.border_color, false, Some((set.border_width, 1.0, 20.0)), s);
             popup::run(hwnd, Place::Below(at), &mut p);
             settings::change(|s| (s.border_color, s.border_width) = (p.color, p.size.unwrap().0));
+        }
+        // Un second clic sur la même ligne annule.
+        Do::Keys(slot) if before == Some(slot) => {}
+        Do::Keys(slot) => hook::listen(hwnd, slot),
+        Do::ResetKeys => {
+            settings::change(|s| s.keys.clear());
+            crate::apply_hotkeys();
+            status(hwnd, "Raccourcis d'origine rétablis");
         }
         Do::Theme => {
             let now = settings::get().theme;
@@ -1723,6 +1774,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let touch = from_touch();
             unsafe { SetCapture(hwnd) };
             let cmd = with(hwnd, |e| e.mouse_down(p, touch)).flatten();
+            if !matches!(cmd, Some(Cmd::Row(_))) {
+                hook::stop_listening();
+            }
             redraw(hwnd);
             if let Some(c) = cmd {
                 let _ = unsafe { ReleaseCapture() };
@@ -1775,6 +1829,17 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             e.wheel((wp.0 >> 16) as i16 as f32, down(VK_CONTROL), down(VK_SHIFT));
             None
         }),
+        hook::WM_KEYS => keys_typed(hwnd, wp.0 as u32),
+        WM_KILLFOCUS => {
+            hook::stop_listening();
+            redraw(hwnd);
+        }
+        // Secours si Windows a retiré le crochet clavier.
+        WM_KEYDOWN | WM_SYSKEYDOWN if hook::listening().is_some() => {
+            if !keys::is_modifier(wp.0 as u32) {
+                keys_typed(hwnd, hook::combo(wp.0 as u32).unwrap_or(0));
+            }
+        }
         WM_KEYDOWN => act(hwnd, |e| e.key(VIRTUAL_KEY(wp.0 as u16), down(VK_CONTROL) && !down(VK_MENU))),
         WM_TIMER => match wp.0 {
             TIMER_STATUS => {
@@ -2004,6 +2069,19 @@ pub mod tests {
         assert_eq!(click(&mut e, Cmd::Row(i)), Some(Cmd::Row(i)));
         assert_eq!(e.key(VK_ESCAPE, false), None);
         assert!(!e.settings);
+    }
+
+    #[test]
+    fn page_des_raccourcis() {
+        let mut e = editor((1168, 751), false);
+        e.run(Cmd::Settings);
+        let i = rows().iter().position(|r| matches!(r, Row::Extra(.., Do::Keys(0)))).unwrap();
+        e.scroll = e.button(Cmd::Row(i)).unwrap().y0 - 200;
+        hook::listen(HWND(1 as _), 1);
+        dump("4-raccourcis.png", &e.paint().to_image());
+        assert_eq!(click(&mut e, Cmd::Row(i)), Some(Cmd::Row(i)));
+        assert_eq!(hook::stop_listening(), Some(1));
+        assert_eq!(hook::listening(), None);
     }
 
     #[test]

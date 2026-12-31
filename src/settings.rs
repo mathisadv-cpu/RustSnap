@@ -28,6 +28,8 @@ pub struct Settings {
     pub system_audio: bool,
     // Application
     pub hotkeys: bool,
+    /// Voir `keys::ACTIONS` ; vide : raccourcis d'origine.
+    pub keys: Vec<u32>,
     /// 0 : système, 1 : clair, 2 : sombre.
     pub theme: u32,
     pub auto_update: bool,
@@ -64,6 +66,7 @@ impl Default for Settings {
             mic_device: String::new(),
             system_audio: true,
             hotkeys: true,
+            keys: vec![],
             theme: 0,
             auto_update: true,
             ask_install: true,

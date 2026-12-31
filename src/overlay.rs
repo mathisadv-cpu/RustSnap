@@ -7,6 +7,7 @@ use crate::ink::{Ink, draw_selection};
 use crate::ocr::Text;
 use crate::popup::{self, Mark, Place, item};
 use crate::settings;
+use crate::{Mode, keys};
 use crate::shapes::{Shape, Tool};
 use crate::tools::*;
 use crate::ui::{Bar, Icon, Look, Theme, glyph};
@@ -255,8 +256,8 @@ impl Overlay {
                 (q.on, q.enabled) = (self.quick && !video, !video);
                 b.sep();
                 b.icon(Cmd::Color, glyph::DROPPER, "Sélecteur de couleur");
-                b.icon(Cmd::TextMode, Icon::TextScan, "Extracteur de texte (Win + Maj + T)");
-                b.icon(Cmd::ImageMode, Icon::ImageScan, "Détecteur d'image (Win + Maj + I)");
+                b.icon(Cmd::TextMode, Icon::TextScan, keys::tip("Extracteur de texte", Mode::Text));
+                b.icon(Cmd::ImageMode, Icon::ImageScan, keys::tip("Détecteur d'image", Mode::Image));
             }
         }
         b.sep();

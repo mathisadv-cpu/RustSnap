@@ -10,6 +10,7 @@ mod hook;
 mod icons;
 mod ink;
 mod install;
+mod keys;
 mod ocr;
 mod output;
 mod overlay;
@@ -425,12 +426,12 @@ fn tray_menu(main: HWND, at: gfx::Pt) {
     let recording = RECORDING.load(SeqCst);
     let record = if recording { "Arrêter l'enregistrement" } else { "Nouvel enregistrement" };
     let list = [
-        (item(Some(glyph::CAMERA), "Nouvelle capture", "Win+Maj+S"), 1),
-        (item(Some(glyph::VIDEO), record, "Win+Maj+R"), 2),
-        (item(Some(Icon::TextScan), "Extracteur de texte", "Win+Maj+T"), 3),
-        (item(Some(Icon::ImageScan), "Détecteur d'image", "Win+Maj+I"), 10),
-        (item(Some(glyph::DROPPER), "Sélecteur de couleur", ""), 4),
-        (item(Some(glyph::FIT), "Capturer tout l'écran", "Ctrl+Impr écran"), 5),
+        (item(Some(glyph::CAMERA), "Nouvelle capture", keys::hint(Mode::Region)), 1),
+        (item(Some(glyph::VIDEO), record, keys::hint(Mode::Record)), 2),
+        (item(Some(Icon::TextScan), "Extracteur de texte", keys::hint(Mode::Text)), 3),
+        (item(Some(Icon::ImageScan), "Détecteur d'image", keys::hint(Mode::Image)), 10),
+        (item(Some(glyph::DROPPER), "Sélecteur de couleur", keys::hint(Mode::Color)), 4),
+        (item(Some(glyph::FIT), "Capturer tout l'écran", keys::hint(Mode::Screen)), 5),
         (item(Some(glyph::IMAGE), "Ouvrir RustSnap", "").split(), 6),
         (item(Some(glyph::FOLDER), "Ouvrir le dossier des captures", ""), 7),
         (item(Some(glyph::SETTINGS), "Paramètres", ""), 8),
@@ -464,15 +465,19 @@ fn tray_menu(main: HWND, at: gfx::Pt) {
 /// Le crochet clavier fait l'essentiel ; ces raccourcis prennent le relais quand une fenêtre
 /// administrateur est active, car Windows lui cache alors les touches.
 pub fn apply_hotkeys() {
-    let (on, hwnd) = (settings::get().hotkeys, main_window());
-    hook::ENABLED.store(on, SeqCst);
-    let keys = [HOT_KEY_MODIFIERS(0), MOD_CONTROL, MOD_ALT];
-    for (id, mods) in keys.into_iter().enumerate() {
+    let (set, hwnd) = (settings::get(), main_window());
+    hook::ENABLED.store(set.hotkeys, SeqCst);
+    for (id, c) in keys::all(&set.keys).into_iter().enumerate() {
+        hook::KEYS[id].store(c, SeqCst);
+        let mods = [(keys::CTRL, MOD_CONTROL), (keys::ALT, MOD_ALT), (keys::SHIFT, MOD_SHIFT), (keys::WIN, MOD_WIN)];
+        let mods = mods.iter().filter(|m| c & m.0 != 0).fold(MOD_NOREPEAT, |a, m| a | m.1);
+        // Ici, Ctrl + Alt se déclencherait aussi avec AltGr, en pleine frappe.
+        let typing = c & (keys::CTRL | keys::ALT) == keys::CTRL | keys::ALT;
         unsafe {
-            if on {
-                let _ = RegisterHotKey(Some(hwnd), id as i32, mods | MOD_NOREPEAT, VK_SNAPSHOT.0 as u32);
-            } else {
-                let _ = UnregisterHotKey(Some(hwnd), id as i32);
+            let _ = UnregisterHotKey(Some(hwnd), id as i32);
+            if set.hotkeys && c != 0 && !typing {
+                // Refusé quand Windows ou une autre application l'utilise : le crochet suffit.
+                let _ = RegisterHotKey(Some(hwnd), id as i32, mods, c & 0xFF);
             }
         }
     }
@@ -526,7 +531,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             NIN_BALLOONUSERCLICK if CLICK_OPENS_LAST.load(SeqCst) => open_last(),
             _ => {}
         },
-        WM_CAPTURE | WM_HOTKEY => start_capture(Mode::from(wp.0)),
+        WM_CAPTURE => start_capture(Mode::from(wp.0)),
+        WM_HOTKEY => _ = keys::ACTIONS.get(wp.0).map(|a| start_capture(a.0)),
         WM_OPEN_LAST => open_last(),
         WM_OPEN => report(editor::open_or_focus()),
         // Les fenêtres ouvertes peuvent proposer d'enregistrer, et donc retenir la fermeture.
