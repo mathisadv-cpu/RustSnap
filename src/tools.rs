@@ -47,6 +47,7 @@ pub enum Cmd {
     Quick,
     Color,
     TextMode,
+    ImageMode,
     Close,
     Back,
     Format,

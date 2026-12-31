@@ -207,7 +207,7 @@ fn rows() -> Vec<Row> {
         Row::Toggle(glyph::MIC, "Inclure l'entrée du microphone par défaut", "", Opt::Mic),
         Row::Toggle(glyph::SPEAKER, "Inclure l'audio système par défaut", "", Opt::SystemAudio),
         Row::Title("Raccourcis"),
-        Row::Toggle(glyph::KEYBOARD, "Utiliser les raccourcis de Windows avec RustSnap", "Impr écran, Win + Maj + S, Win + Maj + R et Win + Maj + T", Opt::Hotkeys),
+        Row::Toggle(glyph::KEYBOARD, "Utiliser les raccourcis de Windows avec RustSnap", "Impr écran, Win + Maj + S, Win + Maj + R, T et I", Opt::Hotkeys),
         Row::Title("Apparence"),
         Row::Button(glyph::PAINT, "Thème d'application".into(), theme.into(), "Modifier", Do::Theme),
         Row::Title("À propos"),
@@ -338,6 +338,7 @@ impl Editor {
         if matches!(self.content, Content::Empty) {
             left.sep();
             left.icon(Cmd::TextMode, Icon::TextScan, "Extracteur de texte (Win + Maj + T)");
+            left.icon(Cmd::ImageMode, Icon::ImageScan, "Détecteur d'image (Win + Maj + I)");
         }
 
         let mut right = Bar::new(0.0, 8.0 * s, s);
@@ -1475,6 +1476,7 @@ fn execute(hwnd: HWND, c: Cmd) {
             }
         }
         Cmd::TextMode => crate::text_from(hwnd),
+        Cmd::ImageMode => crate::image_from(hwnd),
         Cmd::Mode => {
             let Some((now, video)) = with(hwnd, |e| (e.snip, e.video_mode)) else { return };
             let list = if video { &SNIPS[..2] } else { &SNIPS[..] };

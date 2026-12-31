@@ -17,7 +17,7 @@ FIT full_screen_maximize | SPEAKER speaker_2 | IMAGE image
 TIMER_OFF timer_off | TIMER_BODY timer_3
 TIMER_3 timer_3 | TIMER_10 timer_10 | SHAPES shapes
 SQUARE square | CIRCLE circle | ARROW arrow_up_left | NONE prohibited
-TEXT_SCAN scan_text | SEARCH search_visual | QUICK_MARKUP image_edit
+TEXT_SCAN scan_text | IMAGE_SCAN image_sparkle | SEARCH search_visual | QUICK_MARKUP image_edit
 SOUND desktop_speaker | SOUND_OFF desktop_speaker_off | RECORD record
 SNIP_WINDOW window | SNIP_SCREEN desktop | SNIP_FREE lasso
 ASK question_circle | WINDOWS window_multiple | KEYBOARD keyboard | SYNC arrow_sync | INFO info

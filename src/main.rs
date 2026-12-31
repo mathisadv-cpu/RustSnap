@@ -2,6 +2,7 @@
 
 mod capture;
 mod crisp;
+mod detect;
 mod editor;
 mod emoji;
 mod gfx;
@@ -68,11 +69,13 @@ pub enum Mode {
     Record,
     Text,
     Color,
+    Image,
 }
 
 impl Mode {
     fn from(n: usize) -> Mode {
-        [Mode::Region, Mode::Screen, Mode::Window, Mode::Record, Mode::Text, Mode::Color][n.min(5)]
+        use Mode::*;
+        [Region, Screen, Window, Record, Text, Color, Image][n.min(6)]
     }
 }
 
@@ -137,6 +140,7 @@ fn start_capture(mode: Mode) {
         Mode::Record => open_overlay(snip, Kind::Video),
         Mode::Text => open_overlay(snip, Kind::Text),
         Mode::Color => open_overlay(snip, Kind::Color),
+        Mode::Image => open_overlay(snip, Kind::Image),
         Mode::Screen => grab_now(capture::current_monitor().rect),
         Mode::Window => grab_now(capture::active_window()),
     });
@@ -163,9 +167,13 @@ pub fn text_from(editor: HWND) {
     hide_and_snip(editor, Snip::Rect, Kind::Text, 0);
 }
 
+pub fn image_from(editor: HWND) {
+    hide_and_snip(editor, Snip::Rect, Kind::Image, 0);
+}
+
 fn delayed_snip() {
     let snip = Snip::from_index(SNIP.load(SeqCst));
-    let kind = [Kind::Photo, Kind::Video, Kind::Color, Kind::Text][KIND.load(SeqCst)];
+    let kind = [Kind::Photo, Kind::Video, Kind::Color, Kind::Text, Kind::Image][KIND.load(SeqCst)];
     finish_capture(if snip == Snip::Screen && kind == Kind::Photo {
         grab_now(capture::current_monitor().rect)
     } else {
@@ -420,6 +428,7 @@ fn tray_menu(main: HWND, at: gfx::Pt) {
         (item(Some(glyph::CAMERA), "Nouvelle capture", "Win+Maj+S"), 1),
         (item(Some(glyph::VIDEO), record, "Win+Maj+R"), 2),
         (item(Some(Icon::TextScan), "Extracteur de texte", "Win+Maj+T"), 3),
+        (item(Some(Icon::ImageScan), "Détecteur d'image", "Win+Maj+I"), 10),
         (item(Some(glyph::DROPPER), "Sélecteur de couleur", ""), 4),
         (item(Some(glyph::FIT), "Capturer tout l'écran", "Ctrl+Impr écran"), 5),
         (item(Some(glyph::IMAGE), "Ouvrir RustSnap", "").split(), 6),
@@ -442,6 +451,7 @@ fn tray_menu(main: HWND, at: gfx::Pt) {
         Some(2) => later(Mode::Record),
         Some(3) => later(Mode::Text),
         Some(4) => later(Mode::Color),
+        Some(10) => later(Mode::Image),
         Some(5) => later(Mode::Screen),
         Some(6) => report(editor::open_or_focus()),
         Some(7) => output::reveal(&output::folder()),

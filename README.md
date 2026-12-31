@@ -42,12 +42,19 @@ Les exécutables ne sont pas signés : au premier lancement, SmartScreen peut af
 | `Alt+Impr écran` | Capturer la fenêtre active |
 | `Win+Maj+R` | Enregistrer l'écran, ou arrêter l'enregistrement |
 | `Win+Maj+T` | Extraire le texte d'une zone |
+| `Win+Maj+I` | Détecter une image et la capturer |
 
 ![La barre de capture](docs/barre.png)
 
-De gauche à droite : capture ou vidéo, zone (rectangle, fenêtre, plein écran, forme libre), annotation rapide, sélecteur de couleur, extracteur de texte, fermer.
+De gauche à droite : capture ou vidéo, zone (rectangle, fenêtre, plein écran, forme libre), annotation rapide, sélecteur de couleur, extracteur de texte, détecteur d'image, fermer.
 
 La capture est copiée et enregistrée dans `Images\Screenshots` (« Captures d'écran »), les vidéos dans `Vidéos\Enregistrements d’écran`. Cliquez sur la notification pour annoter.
+
+## Détecteur d'image
+
+Passez la souris sur une photo, une case de manga ou une vignette : RustSnap l'entoure, et un clic la capture sans le reste de la page. La molette élargit ou resserre le cadre (la carte, la planche entière). On peut aussi tracer un cadre à la main.
+
+L'analyse se fait sur l'ordinateur, sans modèle d'IA : elle suit les bords réels des pixels. Elle ne trouve que des images rectangulaires, et rate celles qui se fondent dans la page (fond transparent ou de la même couleur) ou qu'un autre élément recouvre.
 
 ## Annotation rapide
 
@@ -86,8 +93,8 @@ ISCC.exe installer\rustsnap.iss   # installateur, avec Inno Setup 6
 Pour publier une version, changez `version` dans `Cargo.toml`, validez, puis poussez le tag correspondant. GitHub Actions compile l'application et l'installateur, puis publie la release :
 
 ```powershell
-git tag v2.1.1
-git push origin main v2.1.1
+git tag v2.2.1
+git push origin main v2.2.1
 ```
 
 Licence MIT. Les icônes viennent de [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) de Microsoft, aussi sous licence MIT ([texte](assets/LICENCE-fluent.txt)).

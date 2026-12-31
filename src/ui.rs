@@ -107,6 +107,7 @@ pub enum Icon {
     Fill(u32),
     Outline(u32),
     TextScan,
+    ImageScan,
     Search,
     QuickMarkup,
     SystemAudio(bool),
@@ -215,6 +216,7 @@ pub fn draw_icon(g: &Gfx, icon: Icon, cx: f32, cy: f32, s: f32, ink: u32) {
             g.disc(cx, cy, 3.0 * s, 0xFF202020);
         }
         Icon::TextScan => art(&art::TEXT_SCAN),
+        Icon::ImageScan => art(&art::IMAGE_SCAN),
         Icon::Search => art(&art::SEARCH),
         Icon::QuickMarkup => art(&art::QUICK_MARKUP),
         Icon::SystemAudio(on) => art(if on { &art::SOUND } else { &art::SOUND_OFF }),
@@ -487,7 +489,7 @@ mod tests {
             glyph::SNIP_FREE, glyph::ASK, glyph::WINDOWS, glyph::KEYBOARD, glyph::SYNC, glyph::INFO, glyph::POWER,
             glyph::DOWNLOAD, glyph::GLOBE, Icon::Timer(0), Icon::Timer(3), Icon::Timer(5), Icon::Timer(10),
             Icon::Pen(0xFFE81224), Icon::Marker(0xFFFFE600), Icon::Shapes, Icon::Rect, Icon::Ellipse, Icon::Line, Icon::Arrow,
-            Icon::Fill(NONE), Icon::Fill(0xFF00AAFF), Icon::Outline(0xFFE81224), Icon::TextScan, Icon::Search,
+            Icon::Fill(NONE), Icon::Fill(0xFF00AAFF), Icon::Outline(0xFFE81224), Icon::TextScan, Icon::ImageScan, Icon::Search,
             Icon::QuickMarkup, Icon::SystemAudio(true), Icon::SystemAudio(false), Icon::Record,
         ];
         let d = Dib::new(560, 700).unwrap();

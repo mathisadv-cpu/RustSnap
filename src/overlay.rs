@@ -1,6 +1,7 @@
 //! Écran de sélection : barre de capture, annotation rapide, pipette, extraction de texte et préparation
 //! d'un enregistrement. `Overlay` contient la logique, sans dépendre d'une fenêtre ; Win32 est en bas.
 
+use crate::detect::{self, Found};
 use crate::gfx::{Dib, Font, Gfx, Image, Pt, R};
 use crate::ink::{Ink, draw_selection};
 use crate::ocr::Text;
@@ -21,6 +22,8 @@ pub enum Kind {
     Video,
     Color,
     Text,
+    /// Détecteur d'image.
+    Image,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -62,6 +65,10 @@ pub struct Overlay {
     dim: Dib,
     back: Dib,
     windows: Vec<R>,
+    /// Images repérées à l'écran, cherchées à la première utilisation du détecteur.
+    found: Option<Vec<Found>>,
+    /// Objet choisi à la molette plutôt que celui proposé.
+    pick: Option<R>,
     monitors: Vec<Monitor>,
     /// Écran où s'affiche la barre.
     home: usize,
@@ -98,6 +105,8 @@ impl Overlay {
             dim,
             back,
             windows,
+            found: None,
+            pick: None,
             monitors,
             home,
             kind,
@@ -131,7 +140,25 @@ impl Overlay {
             }
             self.snip = self.snip.for_video();
         }
+        if kind == Kind::Image && self.found.is_none() {
+            self.found = Some(self.find_images());
+        }
+        self.pick = None;
         self.sel = self.candidate();
+    }
+    /// Un écran par fil : chacun a son échelle.
+    fn find_images(&self) -> Vec<Found> {
+        let (px, w, all) = (self.ink.base.pixels(), self.ink.base.w as usize, self.bounds());
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = self
+                .monitors
+                .iter()
+                .map(|m| (m.rect.intersect(&all), m.scale))
+                .filter(|(r, _)| !r.is_empty())
+                .map(|(r, scale)| s.spawn(move || detect::scan(px, w, r, scale)))
+                .collect();
+            jobs.into_iter().flat_map(|j| j.join().unwrap_or_default()).collect()
+        })
     }
     fn bounds(&self) -> R {
         self.ink.base.bounds()
@@ -144,17 +171,42 @@ impl Overlay {
     }
     /// Mode de sélection réellement utilisé : la pipette et le texte ignorent celui de la barre.
     fn shape(&self) -> Snip {
-        if self.kind == Kind::Text { Snip::Rect } else { self.snip }
+        if matches!(self.kind, Kind::Text | Kind::Image) { Snip::Rect } else { self.snip }
     }
 
-    /// Fenêtre sous le curseur, en mode fenêtre uniquement.
+    /// Image sous le curseur avec le détecteur, ou fenêtre en mode fenêtre.
     fn candidate(&self) -> Option<R> {
+        if self.kind == Kind::Image {
+            if self.over_bar(self.mouse) {
+                return None;
+            }
+            let (list, best) = detect::under(self.found.as_deref()?, self.mouse);
+            return self.pick.filter(|r| list.contains(r)).or(best.map(|i| list[i]));
+        }
         if self.shape() != Snip::Window || self.kind == Kind::Color || self.hover.is_some() {
             return None;
         }
         let under = self.windows.iter().find(|r| r.contains(self.mouse)).copied();
         let r = under.unwrap_or(self.monitor_at(self.mouse).rect).intersect(&self.bounds());
         (!r.is_empty()).then_some(r)
+    }
+
+    /// Molette : cadre plus large ou plus serré autour du curseur.
+    fn wheel(&mut self, wider: bool) {
+        if self.kind != Kind::Image || self.stage != Stage::Pick || self.drag != Drag::None {
+            return;
+        }
+        let (list, _) = detect::under(self.found.as_deref().unwrap_or_default(), self.mouse);
+        let at = self.sel.and_then(|s| list.iter().position(|r| *r == s));
+        let next = match at {
+            Some(i) if wider => i.saturating_sub(1),
+            Some(i) => i + 1,
+            None => list.len().saturating_sub(1),
+        };
+        if let Some(r) = list.get(next) {
+            self.pick = Some(*r);
+            self.sel = self.candidate();
+        }
     }
 
     // ---- Barres ----
@@ -178,6 +230,13 @@ impl Overlay {
                 btn.enabled = self.text.as_ref().is_some_and(|t| !t.words.is_empty());
                 b.icon(Cmd::TextOptions, glyph::MORE, "Options");
             }
+            (Kind::Image, _) => {
+                b.icon(Cmd::Back, glyph::BACK, "Précédent");
+                b.sep();
+                let none = self.found.as_ref().is_none_or(|f| f.is_empty());
+                let text = if none { "Aucune image détectée : tracez un cadre" } else { "Cliquez sur une image" };
+                b.label(Cmd::ImageMode, Some(Icon::ImageScan), text, false, "").enabled = false;
+            }
             (_, Stage::Adjust | Stage::Count(_)) => {
                 b.label(Cmd::Record, Some(Icon::Record), "Démarrer", false, "Démarrer l'enregistrement").look = Look::Accent;
                 b.gap(74.0);
@@ -197,6 +256,7 @@ impl Overlay {
                 b.sep();
                 b.icon(Cmd::Color, glyph::DROPPER, "Sélecteur de couleur");
                 b.icon(Cmd::TextMode, Icon::TextScan, "Extracteur de texte (Win + Maj + T)");
+                b.icon(Cmd::ImageMode, Icon::ImageScan, "Détecteur d'image (Win + Maj + I)");
             }
         }
         b.sep();
@@ -312,6 +372,11 @@ impl Overlay {
         self.mouse = p;
         match (self.drag, self.shape()) {
             (Drag::New(_), _) if self.kind == Kind::Color => {}
+            // Tant que la souris bouge à peine, c'est un clic sur l'image détectée.
+            (Drag::New(a), _) if self.kind == Kind::Image => {
+                let moved = (p.0 - a.0).abs() > 8 || (p.1 - a.1).abs() > 8;
+                self.sel = if moved { Some(R::spanning(a, p)) } else { self.candidate() };
+            }
             (Drag::New(a), Snip::Rect) => {
                 let moved = (p.0 - a.0).abs() > 3 || (p.1 - a.1).abs() > 3;
                 if moved || self.sel.is_some() {
@@ -336,6 +401,8 @@ impl Overlay {
             (Drag::Text, _) => self.text.iter_mut().for_each(|t| t.drag(p)),
             (Drag::None, _) => {
                 self.hover = self.hit(p);
+                // Le cadre choisi à la molette est oublié dès qu'on en sort.
+                self.pick = self.pick.filter(|r| r.contains(p));
                 if self.stage == Stage::Pick {
                     self.sel = self.candidate();
                 }
@@ -373,6 +440,16 @@ impl Overlay {
     /// Une zone vient d'être choisie.
     fn selected(&mut self) -> Option<Outcome> {
         self.sel?;
+        if self.kind == Kind::Image {
+            // La suite est celle d'une photo.
+            self.kind = Kind::Photo;
+            self.path.clear();
+            if !self.quick {
+                return Some(Outcome::Take);
+            }
+            self.stage = Stage::Adjust;
+            return None;
+        }
         match self.kind {
             Kind::Photo if !self.quick || self.shape() == Snip::Free => return Some(Outcome::Take),
             Kind::Text => return self.read_text(),
@@ -402,6 +479,7 @@ impl Overlay {
             Cmd::Video => self.set_kind(Kind::Video),
             Cmd::Color => self.set_kind(Kind::Color),
             Cmd::TextMode => self.set_kind(Kind::Text),
+            Cmd::ImageMode => self.set_kind(Kind::Image),
             Cmd::Back => self.set_kind(Kind::Photo),
             Cmd::Quick => {
                 self.quick = !self.quick;
@@ -846,6 +924,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             o.mouse_move(p, down(VK_SHIFT));
             None
         }),
+        WM_MOUSEWHEEL => update(hwnd, |o| {
+            o.wheel((wp.0 >> 16) as i16 > 0);
+            None
+        }),
         WM_LBUTTONUP => {
             let _ = unsafe { ReleaseCapture() };
             // La position du relâchement fait foi, même sans WM_MOUSEMOVE juste avant.
@@ -935,7 +1017,7 @@ mod tests {
         let o = overlay(Snip::Rect, Kind::Photo);
         let b = o.top_bar();
         let (p, mid) = (b.panel.unwrap(), |c: Cmd| b.find(c).map(|b| (b.r.x0 + b.r.x1) / 2).unwrap());
-        assert_eq!(p.w(), 330);
+        assert_eq!(p.w(), 370);
         assert_eq!([Cmd::Quick, Cmd::Color, Cmd::TextMode].map(|c| mid(c) - p.x0), [168, 217, 257]);
         dump("1-barre.png", &screen(&o));
     }
@@ -1007,6 +1089,52 @@ mod tests {
         assert_eq!(o.tick((-100, 0)), Some(Outcome::Record { area, mic: true, system: true }));
     }
 
+    #[test]
+    fn detecteur_d_image() {
+        let (card, img) = (R::new(280, 180, 720, 560), R::new(300, 200, 700, 450));
+        let mut base = sample();
+        for y in 0..900 {
+            for x in 0..1600 {
+                let v = (x * 31 + y * 17) as u32 % 97 + 80;
+                let inside = img.contains((x, y));
+                base.pixels_mut()[(y * 1600 + x) as usize] = if inside { v << 16 | (v / 2) << 8 | (200 - v) } else if card.contains((x, y)) { 0xC0C0C0 } else { 0xF0F0F0 };
+            }
+        }
+        let mon = || vec![Monitor { rect: R::new(0, 0, 1600, 900), scale: 1.0 }];
+        let mut o = Overlay::new(base, vec![], mon(), (50, 800), Snip::Free, Kind::Photo).unwrap();
+        o.theme = Theme::new(true);
+        o.quick = false;
+        click(&mut o, Cmd::ImageMode);
+        o.mouse_move((50, 800), false);
+        assert_eq!(o.sel, None);
+        o.mouse_move((400, 300), false);
+        assert_eq!(o.sel, Some(img));
+        o.wheel(true);
+        assert_eq!(o.sel, Some(card));
+        o.mouse_move((410, 310), false);
+        assert_eq!(o.sel, Some(card));
+        o.wheel(false);
+        assert_eq!(o.sel, Some(img));
+        o.wheel(true);
+        o.mouse_move((50, 800), false);
+        o.mouse_move((400, 300), false);
+        assert_eq!(o.sel, Some(img));
+        dump("1-image.png", &screen(&o));
+        // Un clic qui tremble prend l'image ; hors de toute image, il ne prend rien.
+        assert_eq!(drag(&mut o, (50, 800), (52, 801)), None);
+        assert_eq!(drag(&mut o, (400, 300), (404, 303)), Some(Outcome::Take));
+        let out = o.render().unwrap();
+        assert_eq!((out.w, out.h), (400, 250));
+        assert!(out.px.iter().all(|p| *p != 0xF0F0F0 && *p != 0xC0C0C0));
+        // Un vrai tracé reste possible, et l'annotation rapide s'ouvre sur l'image.
+        o.set_kind(Kind::Image);
+        assert_eq!(drag(&mut o, (100, 100), (199, 149)), Some(Outcome::Take));
+        assert_eq!(o.sel, Some(R::new(100, 100, 200, 150)));
+        (o.quick, _) = (true, o.set_kind(Kind::Image));
+        assert_eq!(drag(&mut o, (400, 300), (400, 300)), None);
+        assert!(o.stage == Stage::Adjust && o.sel == Some(img));
+    }
+
     /// Un redessin partiel doit donner la même image qu'un redessin complet.
     #[test]
     fn redessin_partiel_identique() {
@@ -1017,6 +1145,7 @@ mod tests {
             (Snip::Rect, Kind::Photo, true),
             (Snip::Rect, Kind::Color, false),
             (Snip::Rect, Kind::Video, false),
+            (Snip::Window, Kind::Image, false),
         ] {
             let mut o = overlay(snip, kind);
             o.quick = quick;
