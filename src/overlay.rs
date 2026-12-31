@@ -184,7 +184,7 @@ impl Overlay {
                 let mic = if self.mic { (glyph::MIC, "Désactiver le micro") } else { (glyph::MIC_OFF, "Activer le micro") };
                 b.icon(Cmd::Mic, mic.0, mic.1);
                 b.gap(-8.0);
-                b.icon(Cmd::MicMenu, Icon::Glyph("\u{E70D}"), "Choisir le micro");
+                b.icon(Cmd::MicMenu, glyph::CHEVRON, "Choisir le micro");
                 let tip = if self.system { "Désactiver l'audio système" } else { "Activer l'audio système" };
                 b.icon(Cmd::System, Icon::SystemAudio(self.system), tip);
             }
@@ -222,7 +222,7 @@ impl Overlay {
         let mut b = Bar::new(0.0, y, s);
         b.label(Cmd::Take, None, "Capturer", false, "Capturer (Ctrl+Entrée)").look = Look::Accent;
         b.gap(-8.0);
-        b.icon(Cmd::TakeMenu, Icon::Glyph("\u{E70D}"), "Autres options").look = Look::Accent;
+        b.icon(Cmd::TakeMenu, glyph::CHEVRON, "Autres options").look = Look::Accent;
         b.icon(Cmd::Share, glyph::SHARE, "Partager");
         b.icon(Cmd::Search, Icon::Search, "Recherche visuelle avec Bing");
         b.sep();

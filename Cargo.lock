@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "rustsnap"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "gif",
  "png",
@@ -220,6 +220,7 @@ dependencies = [
  "sha2",
  "windows",
  "windows-collections",
+ "windows-numerics",
  "winresource",
 ]
 

@@ -17,10 +17,10 @@ pub enum Snip {
 }
 
 pub const SNIPS: [(Snip, Icon, &str); 4] = [
-    (Snip::Rect, Icon::Glyph("\u{F407}"), "Rectangle"),
-    (Snip::Window, Icon::Glyph("\u{F7ED}"), "Fenêtre"),
-    (Snip::Screen, Icon::Glyph("\u{E9A6}"), "Plein écran"),
-    (Snip::Free, Icon::Glyph("\u{F408}"), "Forme libre"),
+    (Snip::Rect, glyph::SNIP_RECT, "Rectangle"),
+    (Snip::Window, glyph::SNIP_WINDOW, "Fenêtre"),
+    (Snip::Screen, glyph::SNIP_SCREEN, "Plein écran"),
+    (Snip::Free, glyph::SNIP_FREE, "Forme libre"),
 ];
 
 impl Snip {

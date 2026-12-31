@@ -1,6 +1,7 @@
 //! Thème, icônes et barres d'outils communes à tous les écrans.
 
 use crate::gfx::{Font, Gfx, Pt, R, text_width};
+use crate::icons::{self as art, Art};
 use crate::shapes::NONE;
 use std::sync::LazyLock;
 use windows::core::w;
@@ -92,11 +93,13 @@ impl Theme {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Icon {
-    Glyph(&'static str),
+    Art(&'static Art),
     Timer(u32),
     Pen(u32),
     Marker(u32),
     Shapes,
+    /// Rectangle de capture : un cadre et un petit plus.
+    SnipRect,
     Rect,
     Ellipse,
     Line,
@@ -108,149 +111,119 @@ pub enum Icon {
     QuickMarkup,
     SystemAudio(bool),
     Record,
+    Chevron,
 }
 
 pub mod glyph {
     use super::Icon;
-    const fn g(s: &'static str) -> Icon {
-        Icon::Glyph(s)
-    }
-    pub const ADD: Icon = g("\u{E710}");
-    pub const CAMERA: Icon = g("\u{E722}");
-    pub const VIDEO: Icon = g("\u{E714}");
-    pub const MORE: Icon = g("\u{E712}");
-    pub const DROPPER: Icon = g("\u{EF3C}");
-    pub const CROP: Icon = g("\u{E7A8}");
-    pub const UNDO: Icon = g("\u{E7A7}");
-    pub const REDO: Icon = g("\u{E7A6}");
-    pub const SAVE: Icon = g("\u{E74E}");
-    pub const COPY: Icon = g("\u{E8C8}");
-    pub const SHARE: Icon = g("\u{E72D}");
-    pub const SETTINGS: Icon = g("\u{E713}");
-    pub const FOLDER: Icon = g("\u{E838}");
-    pub const PRINT: Icon = g("\u{E749}");
-    pub const MIC: Icon = g("\u{E720}");
-    pub const MIC_OFF: Icon = g("\u{F781}");
-    pub const TRASH: Icon = g("\u{E74D}");
-    pub const EMOJI: Icon = g("\u{E76E}");
-    pub const TABLE: Icon = g("\u{E80A}");
-    pub const REDACT: Icon = g("\u{E932}");
-    pub const CHECK: Icon = g("\u{E73E}");
-    pub const CLOSE: Icon = g("\u{E711}");
-    pub const BACK: Icon = g("\u{E72B}");
-    pub const ZOOM: Icon = g("\u{E8A3}");
-    pub const PLAY: Icon = g("\u{E768}");
-    pub const PAUSE: Icon = g("\u{E769}");
-    pub const STOP: Icon = g("\u{E71A}");
-    pub const ERASER: Icon = g("\u{E75C}");
-    pub const TOUCH: Icon = g("\u{ED5F}");
-    pub const PAINT: Icon = g("\u{E790}");
-    pub const TRIM: Icon = g("\u{E8C6}");
-    pub const CHEVRON: Icon = g("\u{E70D}");
-    pub const FIT: Icon = g("\u{E9A6}");
-    pub const SPEAKER: Icon = g("\u{E767}");
-    pub const IMAGE: Icon = g("\u{E91B}");
+    use crate::icons as art;
+    pub const ADD: Icon = Icon::Art(&art::ADD);
+    pub const CAMERA: Icon = Icon::Art(&art::CAMERA);
+    pub const VIDEO: Icon = Icon::Art(&art::VIDEO);
+    pub const MORE: Icon = Icon::Art(&art::MORE);
+    pub const DROPPER: Icon = Icon::Art(&art::DROPPER);
+    pub const CROP: Icon = Icon::Art(&art::CROP);
+    pub const UNDO: Icon = Icon::Art(&art::UNDO);
+    pub const REDO: Icon = Icon::Art(&art::REDO);
+    pub const SAVE: Icon = Icon::Art(&art::SAVE);
+    pub const COPY: Icon = Icon::Art(&art::COPY);
+    pub const SHARE: Icon = Icon::Art(&art::SHARE);
+    pub const SETTINGS: Icon = Icon::Art(&art::SETTINGS);
+    pub const FOLDER: Icon = Icon::Art(&art::FOLDER);
+    pub const PRINT: Icon = Icon::Art(&art::PRINT);
+    pub const MIC: Icon = Icon::Art(&art::MIC);
+    pub const MIC_OFF: Icon = Icon::Art(&art::MIC_OFF);
+    pub const TRASH: Icon = Icon::Art(&art::TRASH);
+    pub const EMOJI: Icon = Icon::Art(&art::EMOJI);
+    pub const TABLE: Icon = Icon::Art(&art::TABLE);
+    pub const REDACT: Icon = Icon::Art(&art::REDACT);
+    pub const CHECK: Icon = Icon::Art(&art::CHECK);
+    pub const CLOSE: Icon = Icon::Art(&art::CLOSE);
+    pub const BACK: Icon = Icon::Art(&art::BACK);
+    pub const ZOOM: Icon = Icon::Art(&art::ZOOM);
+    pub const PLAY: Icon = Icon::Art(&art::PLAY);
+    pub const PAUSE: Icon = Icon::Art(&art::PAUSE);
+    pub const STOP: Icon = Icon::Art(&art::STOP);
+    pub const ERASER: Icon = Icon::Art(&art::ERASER);
+    pub const TOUCH: Icon = Icon::Art(&art::TOUCH);
+    pub const PAINT: Icon = Icon::Art(&art::PAINT);
+    pub const TRIM: Icon = Icon::Art(&art::TRIM);
+    pub const CHEVRON: Icon = Icon::Chevron;
+    pub const FIT: Icon = Icon::Art(&art::FIT);
+    pub const SPEAKER: Icon = Icon::Art(&art::SPEAKER);
+    pub const IMAGE: Icon = Icon::Art(&art::IMAGE);
+    pub const SNIP_RECT: Icon = Icon::SnipRect;
+    pub const SNIP_WINDOW: Icon = Icon::Art(&art::SNIP_WINDOW);
+    pub const SNIP_SCREEN: Icon = Icon::Art(&art::SNIP_SCREEN);
+    pub const SNIP_FREE: Icon = Icon::Art(&art::SNIP_FREE);
+    pub const ASK: Icon = Icon::Art(&art::ASK);
+    pub const WINDOWS: Icon = Icon::Art(&art::WINDOWS);
+    pub const KEYBOARD: Icon = Icon::Art(&art::KEYBOARD);
+    pub const SYNC: Icon = Icon::Art(&art::SYNC);
+    pub const INFO: Icon = Icon::Art(&art::INFO);
+    pub const POWER: Icon = Icon::Art(&art::POWER);
+    pub const DOWNLOAD: Icon = Icon::Art(&art::DOWNLOAD);
+    pub const GLOBE: Icon = Icon::Art(&art::GLOBE);
 }
 
 pub fn draw_icon(g: &Gfx, icon: Icon, cx: f32, cy: f32, s: f32, ink: u32) {
-    let line = |pts: &[(f32, f32)]| {
-        let pts: Vec<_> = pts.iter().map(|p| (cx + p.0 * s, cy + p.1 * s)).collect();
-        g.lines(&pts, ink, 1.2 * s);
-    };
-    let glyph = |c: &str| g.text_centered(c, cx, cy, Font::Icons, 16.0 * s, ink);
-    let poly = |pts: &[(f32, f32)], c: u32| {
-        let pts: Vec<_> = pts.iter().map(|p| (cx + p.0 * s, cy + p.1 * s)).collect();
-        g.fill_poly(&pts, c);
-    };
-    // Quatre coins, pour les icônes d'analyse.
-    let corners = || {
-        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-            line(&[(7.0 * x, 3.5 * y), (7.0 * x, 6.0 * y), (6.0 * x, 7.0 * y), (3.5 * x, 7.0 * y)]);
-        }
-    };
+    let art = |a: &'static Art| g.art(a, cx, cy, 20.0 * s, ink);
+    // Les traits droits passent au milieu d'un pixel, sinon ils s'étalent sur deux.
+    let (ox, oy, width) = (cx.floor(), cy.floor(), s.round().max(1.0));
+    let snap = |v: f32| if width % 2.0 == 1.0 { (v * s).floor() + 0.5 } else { (v * s).round() };
+    let at = |p: &(f32, f32)| (ox + snap(p.0), oy + snap(p.1));
+    let line = |pts: &[(f32, f32)]| g.lines(&pts.iter().map(at).collect::<Vec<_>>(), ink, width);
+    let poly = |pts: &[(f32, f32)], c: u32| g.fill_poly(&pts.iter().map(at).collect::<Vec<_>>(), c);
     match icon {
-        Icon::Glyph(c) => glyph(c),
-        Icon::Timer(0) => {
-            glyph("\u{E916}");
-            line(&[(-7.5, -7.5), (7.5, 7.5)]);
-        }
+        Icon::Art(a) => art(a),
+        Icon::Timer(0) => art(&art::TIMER_OFF),
+        Icon::Timer(3) => art(&art::TIMER_3),
+        Icon::Timer(10) => art(&art::TIMER_10),
         Icon::Timer(n) => {
-            glyph("\u{E916}");
-            let label = n.to_string();
-            let (w, r) = (text_width(&label, Font::Semi, 9.0 * s), 5.0 * s);
-            let at = R::new((cx + r - w / 2.0) as i32 - 1, (cy + 1.0 * s) as i32, (cx + r + w / 2.0) as i32 + 2, (cy + 9.0 * s) as i32);
-            // Le chiffre remplace le bas du cadran.
-            g.erase(at);
-            g.text_centered(&label, cx + r, cy + r, Font::Semi, 9.0 * s, ink);
+            art(&art::TIMER_BODY);
+            g.text_centered(&n.to_string(), cx + 6.0 * s, cy + 4.0 * s, Font::Ui, 11.0 * s, ink);
         }
         Icon::Pen(c) => {
-            poly(&[(-3.2, 1.5), (3.2, 1.5), (0.0, 7.5)], c);
-            line(&[(-6.0, -6.5), (-6.0, -4.0), (0.0, 7.5), (6.0, -4.0), (6.0, -6.5)]);
+            poly(&[(-3.0, 1.0), (3.0, 1.0), (0.0, 7.0)], c);
+            line(&[(-6.0, -7.0), (-6.0, -4.0), (0.0, 7.0), (6.0, -4.0), (6.0, -7.0)]);
             line(&[(-6.0, -4.0), (6.0, -4.0)]);
         }
         Icon::Marker(c) => {
-            poly(&[(-6.5, -7.0), (6.5, -7.0), (6.5, -1.5), (3.5, 1.5), (3.5, 5.0), (-3.5, 7.5), (-3.5, 1.5), (-6.5, -1.5)], c);
-            line(&[(-6.5, -7.0), (-6.5, -1.5), (-3.5, 1.5), (-3.5, 7.5), (3.5, 5.0), (3.5, 1.5), (6.5, -1.5), (6.5, -7.0)]);
-            line(&[(-6.5, -2.0), (6.5, -2.0)]);
+            let edge = [(-7.0, -7.0), (-7.0, -2.0), (-4.0, 1.0), (-4.0, 7.0), (4.0, 4.0), (4.0, 1.0), (7.0, -2.0), (7.0, -7.0), (-7.0, -7.0)];
+            poly(&edge, c);
+            line(&edge);
+            line(&[(-7.0, -2.0), (7.0, -2.0)]);
         }
-        Icon::Shapes => {
-            let (r, b) = (4.8 * s, 1.2 * s);
-            g.ellipse(cx - 7.5 * s, cy - 7.5 * s, 2.0 * r, 2.0 * r, ink, b);
-            let at = R::new((cx - 2.5 * s) as i32, (cy - 1.5 * s) as i32, (cx + 7.5 * s) as i32, (cy + 7.5 * s) as i32);
-            g.erase(at);
-            g.round_line(at, 2.0 * s, ink);
+        Icon::SnipRect => {
+            line(&[(3.0, 6.0), (-7.0, 6.0), (-8.0, 5.0), (-8.0, -6.0), (-7.0, -7.0), (7.0, -7.0), (8.0, -6.0), (8.0, 1.0)]);
+            line(&[(4.0, 5.0), (8.0, 5.0)]);
+            line(&[(6.0, 3.0), (6.0, 7.0)]);
         }
-        Icon::Rect => {
-            let d = 6.5 * s;
-            g.round_line(R::new((cx - d) as i32, (cy - d) as i32, (cx + d) as i32, (cy + d) as i32), 1.5 * s, ink);
-        }
-        Icon::Ellipse => g.ellipse(cx - 7.0 * s, cy - 7.0 * s, 14.0 * s, 14.0 * s, ink, 1.2 * s),
+        Icon::Shapes => art(&art::SHAPES),
+        Icon::Rect => art(&art::SQUARE),
+        Icon::Ellipse => art(&art::CIRCLE),
         Icon::Line => line(&[(-7.0, -7.0), (7.0, 7.0)]),
-        Icon::Arrow => {
-            line(&[(7.0, 7.0), (-6.5, -6.5)]);
-            line(&[(-6.5, 2.0), (-6.5, -6.5), (2.0, -6.5)]);
-        }
-        Icon::Fill(NONE) | Icon::Outline(NONE) => {
-            g.ellipse(cx - 7.0 * s, cy - 7.0 * s, 14.0 * s, 14.0 * s, ink, 1.2 * s);
-            line(&[(-4.9, 4.9), (4.9, -4.9)]);
-        }
+        Icon::Arrow => art(&art::ARROW),
+        Icon::Fill(NONE) | Icon::Outline(NONE) => art(&art::NONE),
         Icon::Fill(c) => {
             g.disc(cx, cy, 8.0 * s, ink);
             g.disc(cx, cy, 7.0 * s, c | 0xFF000000);
         }
         Icon::Outline(c) => {
-            g.ellipse(cx - 7.0 * s, cy - 7.0 * s, 14.0 * s, 14.0 * s, ink, 1.0 * s);
-            g.ellipse(cx - 4.5 * s, cy - 4.5 * s, 9.0 * s, 9.0 * s, c | 0xFF000000, 4.0 * s);
+            g.disc(cx, cy, 8.0 * s, ink);
+            g.disc(cx, cy, 7.0 * s, c | 0xFF000000);
+            g.disc(cx, cy, 3.0 * s, 0xFF202020);
         }
-        Icon::TextScan => {
-            corners();
-            line(&[(-4.0, -3.0), (2.0, -3.0)]);
-            line(&[(-4.0, 0.0), (4.0, 0.0)]);
-            line(&[(-4.0, 3.0), (2.0, 3.0)]);
-        }
-        Icon::Search => {
-            corners();
-            g.ellipse(cx - 2.6 * s, cy - 2.6 * s, 5.2 * s, 5.2 * s, ink, 1.2 * s);
-        }
-        Icon::QuickMarkup => {
-            line(&[(6.0, -1.5), (6.0, -4.5), (4.5, -6.5), (-5.5, -6.5), (-7.0, -4.5), (-7.0, 4.5), (-5.5, 6.5), (-2.0, 6.5)]);
-            line(&[(-6.5, 5.0), (-1.5, 0.0), (0.5, 1.5)]);
-            line(&[(1.0, 7.5), (1.5, 5.0), (6.0, 0.5), (8.0, 2.5), (3.5, 7.0), (1.0, 7.5)]);
-            g.disc(cx + 2.5 * s, cy - 3.2 * s, 1.2 * s, ink);
-        }
-        Icon::SystemAudio(on) => {
-            line(&[(1.0, 4.5), (-7.5, 4.5), (-7.5, -6.5), (7.5, -6.5), (7.5, -1.0)]);
-            line(&[(-4.0, 7.5), (1.0, 7.5)]);
-            line(&[(3.0, 3.0), (4.5, 3.0), (6.5, 1.0), (6.5, 8.0), (4.5, 6.0), (3.0, 6.0), (3.0, 3.0)]);
-            if on {
-                line(&[(8.5, 2.5), (9.3, 4.5), (8.5, 6.5)]);
-            } else {
-                line(&[(-8.5, -8.5), (8.5, 8.5)]);
-            }
-        }
-        Icon::Record => {
-            g.ellipse(cx - 7.0 * s, cy - 7.0 * s, 14.0 * s, 14.0 * s, ink, 1.2 * s);
-            g.disc(cx, cy, 5.0 * s, ink);
+        Icon::TextScan => art(&art::TEXT_SCAN),
+        Icon::Search => art(&art::SEARCH),
+        Icon::QuickMarkup => art(&art::QUICK_MARKUP),
+        Icon::SystemAudio(on) => art(if on { &art::SOUND } else { &art::SOUND_OFF }),
+        Icon::Record => art(&art::RECORD),
+        Icon::Chevron => {
+            // Sept pixels de large et trois et demi de haut, quelle que soit la place.
+            let d = (3.5 * s.max(1.0)).round();
+            let (x, y) = (ox + 0.5, oy - (d / 2.0).floor() + 0.5);
+            g.lines(&[(x - d, y), (x, y + d), (x + d, y)], ink, 1.1 * s.max(1.0));
         }
     }
 }
@@ -429,10 +402,10 @@ impl<C: Copy + PartialEq> Bar<C> {
             g.text(&b.text, x, cy - h / 2.0, Font::Ui, TEXT * s, ink);
         }
         if b.chevron {
-            g.text_centered("\u{E70D}", r.x1 as f32 - 14.0 * s, cy, Font::Icons, 9.0 * s, ink);
+            draw_icon(g, glyph::CHEVRON, r.x1 as f32 - 14.0 * s, cy, s, ink);
         }
         if b.more && b.on {
-            g.text_centered("\u{E70D}", mid, r.y1 as f32 - 5.0 * s, Font::Icons, 8.0 * s, ink);
+            draw_icon(g, glyph::CHEVRON, mid, r.y1 as f32 - 5.0 * s, s, ink);
         }
         if b.look == Look::Segment && b.on {
             let (w, h) = ((8.0 * s) as i32, (3.0 * s) as i32);
@@ -464,4 +437,77 @@ pub fn tooltip(g: &Gfx, t: &Theme, text: &str, at: Pt, s: f32, within: &R) {
     g.round(r, 4.0 * s, t.popup);
     g.round_line(r, 4.0 * s, t.line);
     g.text(text, r.x0 as f32 + 9.0 * s, r.y0 as f32 + 6.0 * s, Font::Ui, 12.0 * s, t.ink);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gfx::Dib;
+
+    /// Un trait droit doit remplir un pixel entier, pas deux à moitié.
+    #[test]
+    fn traits_nets() {
+        for s in [1.0, 0.8] {
+            let d = Dib::new(48, 48).unwrap();
+            let g = Gfx::new(d.dc);
+            g.fill(d.bounds(), 0xFF000000);
+            draw_icon(&g, glyph::ADD, 24.0, 24.0, s, 0xFFFFFFFF);
+            g.flush();
+            let full = d.pixels().iter().filter(|p| **p & 0xFFFFFF == 0xFFFFFF).count();
+            let half = d.pixels().iter().filter(|p| (0x404040..0xD0D0D0).contains(&(**p & 0xFFFFFF))).count();
+            assert!(full >= 20 && half * 2 < full, "échelle {s} : {full} pleins, {half} gris");
+        }
+    }
+
+    #[test]
+    fn dessin_rapide() {
+        let d = Dib::new(400, 60).unwrap();
+        let g = Gfx::new(d.dc);
+        for round in 0..2 {
+            let t = std::time::Instant::now();
+            (0..100).for_each(|i| draw_icon(&g, glyph::SAVE, 20.0 + (i % 9) as f32 * 40.0, 20.0, 1.0, 0xFFFFFFFF));
+            let icons = t.elapsed() / 100;
+            let t = std::time::Instant::now();
+            (0..100).for_each(|_| g.text("Nouveau", 20.0, 20.0, Font::Ui, 14.0, 0xFFFFFFFF));
+            let text = t.elapsed() / 100;
+            let t = std::time::Instant::now();
+            (0..100).for_each(|_| _ = g.measure("Nouveau", Font::Ui, 14.0));
+            eprintln!("passe {round} : icône {icons:?}, texte {text:?}, mesure {:?}", t.elapsed() / 100);
+        }
+    }
+
+    #[test]
+    fn planche() {
+        let icons = [
+            glyph::ADD, glyph::CAMERA, glyph::VIDEO, glyph::MORE, glyph::DROPPER, glyph::CROP, glyph::UNDO, glyph::REDO,
+            glyph::SAVE, glyph::COPY, glyph::SHARE, glyph::SETTINGS, glyph::FOLDER, glyph::PRINT, glyph::MIC, glyph::MIC_OFF,
+            glyph::TRASH, glyph::EMOJI, glyph::TABLE, glyph::REDACT, glyph::CHECK, glyph::CLOSE, glyph::BACK, glyph::ZOOM,
+            glyph::PLAY, glyph::PAUSE, glyph::STOP, glyph::ERASER, glyph::TOUCH, glyph::PAINT, glyph::TRIM, glyph::CHEVRON,
+            glyph::FIT, glyph::SPEAKER, glyph::IMAGE, glyph::SNIP_RECT, glyph::SNIP_WINDOW, glyph::SNIP_SCREEN,
+            glyph::SNIP_FREE, glyph::ASK, glyph::WINDOWS, glyph::KEYBOARD, glyph::SYNC, glyph::INFO, glyph::POWER,
+            glyph::DOWNLOAD, glyph::GLOBE, Icon::Timer(0), Icon::Timer(3), Icon::Timer(5), Icon::Timer(10),
+            Icon::Pen(0xFFE81224), Icon::Marker(0xFFFFE600), Icon::Shapes, Icon::Rect, Icon::Ellipse, Icon::Line, Icon::Arrow,
+            Icon::Fill(NONE), Icon::Fill(0xFF00AAFF), Icon::Outline(0xFFE81224), Icon::TextScan, Icon::Search,
+            Icon::QuickMarkup, Icon::SystemAudio(true), Icon::SystemAudio(false), Icon::Record,
+        ];
+        let d = Dib::new(560, 700).unwrap();
+        let (g, t) = (Gfx::new(d.dc), Theme::new(true));
+        g.fill(d.bounds(), t.bar);
+        let start = std::time::Instant::now();
+        let mut y = 0.0;
+        for s in [1.0f32, 1.25, 1.5] {
+            for (i, icon) in icons.iter().enumerate() {
+                let (c, r) = ((i % 17) as f32, (i / 17) as f32);
+                draw_icon(&g, *icon, c * 32.0 + 16.0, y + (r + 0.5) * 32.0 * s, s, t.ink);
+            }
+            y += 4.0 * 32.0 * s;
+            for (size, font) in [(12.0, Font::Ui), (14.0, Font::Ui), (14.0, Font::Semi)] {
+                g.text("Enregistrer automatiquement les captures d'écran", 10.0, y, font, size * s, t.ink);
+                y += 20.0 * s;
+            }
+        }
+        g.flush();
+        eprintln!("planche : {:?}", start.elapsed());
+        crate::editor::tests::dump("planche.png", &d.to_image());
+    }
 }

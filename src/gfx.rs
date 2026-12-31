@@ -1,5 +1,8 @@
 //! Surfaces mémoire (DIB 32 bits) et petite surcouche GDI+ pour le dessin anticrénelé.
 
+use crate::crisp;
+use crate::icons::Art;
+use std::cell::Cell;
 use std::sync::Once;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::*;
@@ -162,13 +165,14 @@ pub fn init() {
 pub enum Font {
     Ui,
     Semi,
-    Icons,
 }
 
 /// Contexte GDI+. Les coordonnées entières tombent sur les bords des pixels.
 pub struct Gfx {
     g: *mut GpGraphics,
     fmt: *mut GpStringFormat,
+    dc: HDC,
+    clip: Cell<Option<R>>,
 }
 
 impl Gfx {
@@ -184,10 +188,19 @@ impl Gfx {
             GdipStringFormatGetGenericTypographic(&mut fmt);
             // MeasureTrailingSpaces | NoWrap | NoClip
             GdipSetStringFormatFlags(fmt, 0x800 | 0x1000 | 0x4000);
-            Gfx { g, fmt }
+            Gfx { g, fmt, dc, clip: Cell::new(None) }
         }
     }
+    /// Zone visible, pour les dessins qui ne passent pas par GDI+.
+    fn visible(&self) -> R {
+        self.flush();
+        let mut b = RECT::default();
+        unsafe { GetClipBox(self.dc, &mut b) };
+        let b = R::from(b);
+        self.clip.get().map_or(b, |c| c.intersect(&b))
+    }
     pub fn clip(&self, r: R) {
+        self.clip.set(Some(r));
         unsafe {
             GdipSetClipRectI(self.g, r.x0, r.y0, r.w().max(0), r.h().max(0), CombineModeReplace);
         }
@@ -250,18 +263,6 @@ impl Gfx {
             });
             GdipDeleteRegion(region);
         }
-    }
-    /// Repeint une zone avec la couleur déjà présente dans son coin.
-    pub fn erase(&self, r: R) {
-        self.flush();
-        let mut dc = HDC::default();
-        let c = unsafe {
-            GdipGetDC(self.g, &mut dc);
-            let c = GetPixel(dc, r.x1 - 1, r.y1 - 1).0;
-            GdipReleaseDC(self.g, dc);
-            c
-        };
-        self.fill(r, 0xFF000000 | (c & 255) << 16 | (c & 0xFF00) | c >> 16 & 255);
     }
     /// Contour dessiné à l'extérieur de `r`.
     pub fn frame(&self, r: R, argb: u32, t: i32) {
@@ -345,15 +346,10 @@ impl Gfx {
             let (name, style) = match font {
                 Font::Ui => (w!("Segoe UI"), 0),
                 Font::Semi => (w!("Segoe UI Semibold"), 0),
-                Font::Icons => (w!("Segoe Fluent Icons"), 0),
             };
             let (mut family, mut handle) = (std::ptr::null_mut(), std::ptr::null_mut());
             if GdipCreateFontFamilyFromName(name, std::ptr::null_mut(), &mut family).0 != 0 {
-                // Windows 10 n'a que l'ancienne police d'icônes, aux mêmes codes.
-                let old = GdipCreateFontFamilyFromName(w!("Segoe MDL2 Assets"), std::ptr::null_mut(), &mut family);
-                if !matches!(font, Font::Icons) || old.0 != 0 {
-                    GdipGetGenericFontFamilySansSerif(&mut family);
-                }
+                GdipGetGenericFontFamilySansSerif(&mut family);
             }
             GdipCreateFont(family, size, style, UnitPixel, &mut handle);
             f(handle);
@@ -362,6 +358,9 @@ impl Gfx {
         }
     }
     pub fn text(&self, s: &str, x: f32, y: f32, font: Font, size: f32, argb: u32) {
+        if s.is_empty() || crisp::text(self.dc, self.visible(), s, (x, y), font, size, argb).is_some() {
+            return;
+        }
         let hs = HSTRING::from(s);
         let layout = RectF { X: x, Y: y, Width: 0.0, Height: 0.0 };
         self.font(font, size, |f| {
@@ -371,6 +370,9 @@ impl Gfx {
         });
     }
     pub fn measure(&self, s: &str, font: Font, size: f32) -> (f32, f32) {
+        if let Some(m) = crisp::measure(s, font, size) {
+            return m;
+        }
         let hs = HSTRING::from(s);
         let (layout, mut out) = (RectF::default(), RectF::default());
         let (mut a, mut b) = (0, 0);
@@ -382,6 +384,13 @@ impl Gfx {
     pub fn text_centered(&self, s: &str, cx: f32, cy: f32, font: Font, size: f32, argb: u32) {
         let (w, h) = self.measure(s, font, size);
         self.text(s, cx - w / 2.0, cy - h / 2.0, font, size, argb);
+    }
+}
+
+impl Gfx {
+    /// Icône d'environ `size` pixels, centrée sur `cx`, `cy`.
+    pub fn art(&self, art: &'static Art, cx: f32, cy: f32, size: f32, argb: u32) {
+        crisp::icon(self.dc, self.visible(), art, cx, cy, size, argb);
     }
 }
 

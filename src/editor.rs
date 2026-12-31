@@ -190,8 +190,8 @@ fn rows() -> Vec<Row> {
         Row::Toggle(glyph::SAVE, "Enregistrer automatiquement les captures d'écran originales", "Chaque capture est enregistrée dans le dossier ci-dessous", Opt::AutoSave),
         Row::Extra("Dossier des captures d'écran".into(), path(output::folder()), "Modifier", Do::Folder),
         Row::Extra(String::new(), String::new(), "Ouvrir le dossier", Do::OpenFolder),
-        Row::Toggle(Icon::Glyph("\u{E9CE}"), "Demander d'enregistrer les captures d'écran modifiées", "Avant de fermer une capture modifiée", Opt::AskSave),
-        Row::Toggle(Icon::Glyph("\u{E78B}"), "Plusieurs fenêtres", "Ouvrir chaque capture d'écran dans une nouvelle fenêtre", Opt::MultiWindow),
+        Row::Toggle(glyph::ASK, "Demander d'enregistrer les captures d'écran modifiées", "Avant de fermer une capture modifiée", Opt::AskSave),
+        Row::Toggle(glyph::WINDOWS, "Plusieurs fenêtres", "Ouvrir chaque capture d'écran dans une nouvelle fenêtre", Opt::MultiWindow),
         Row::Toggle(Icon::Rect, "Ajouter une bordure à chaque capture d'écran", "", Opt::Border),
     ];
     if set.border {
@@ -203,23 +203,23 @@ fn rows() -> Vec<Row> {
         Row::Toggle(glyph::SAVE, "Enregistrer automatiquement les enregistrements d'écran originaux", "Chaque vidéo est enregistrée dans le dossier ci-dessous", Opt::VideoSave),
         Row::Extra("Dossier des enregistrements d'écran".into(), path(output::video_folder()), "Modifier", Do::VideoFolder),
         Row::Extra(String::new(), String::new(), "Ouvrir le dossier", Do::OpenVideoFolder),
-        Row::Toggle(Icon::Glyph("\u{E9CE}"), "Demander d'enregistrer les enregistrements d'écran modifiés", "Avant de fermer une vidéo modifiée", Opt::VideoAsk),
+        Row::Toggle(glyph::ASK, "Demander d'enregistrer les enregistrements d'écran modifiés", "Avant de fermer une vidéo modifiée", Opt::VideoAsk),
         Row::Toggle(glyph::MIC, "Inclure l'entrée du microphone par défaut", "", Opt::Mic),
         Row::Toggle(glyph::SPEAKER, "Inclure l'audio système par défaut", "", Opt::SystemAudio),
         Row::Title("Raccourcis"),
-        Row::Toggle(Icon::Glyph("\u{E765}"), "Utiliser les raccourcis de Windows avec RustSnap", "Impr écran, Win + Maj + S, Win + Maj + R et Win + Maj + T", Opt::Hotkeys),
+        Row::Toggle(glyph::KEYBOARD, "Utiliser les raccourcis de Windows avec RustSnap", "Impr écran, Win + Maj + S, Win + Maj + R et Win + Maj + T", Opt::Hotkeys),
         Row::Title("Apparence"),
-        Row::Button(Icon::Glyph("\u{E790}"), "Thème d'application".into(), theme.into(), "Modifier", Do::Theme),
+        Row::Button(glyph::PAINT, "Thème d'application".into(), theme.into(), "Modifier", Do::Theme),
         Row::Title("À propos"),
-        Row::Toggle(Icon::Glyph("\u{E895}"), "Mises à jour automatiques", "Installées en arrière-plan", Opt::AutoUpdate),
-        Row::Button(Icon::Glyph("\u{E946}"), format!("RustSnap {}", update::VERSION), String::new(), "Rechercher une mise à jour", Do::CheckUpdate),
+        Row::Toggle(glyph::SYNC, "Mises à jour automatiques", "Installées en arrière-plan", Opt::AutoUpdate),
+        Row::Button(glyph::INFO, format!("RustSnap {}", update::VERSION), String::new(), "Rechercher une mise à jour", Do::CheckUpdate),
     ]);
     if install::is_installed() {
-        out.push(Row::Toggle(Icon::Glyph("\u{E7E8}"), "Lancer au démarrage de Windows", "", Opt::Autostart));
+        out.push(Row::Toggle(glyph::POWER, "Lancer au démarrage de Windows", "", Opt::Autostart));
     } else {
-        out.push(Row::Button(Icon::Glyph("\u{E896}"), "Installer RustSnap sur ce PC".into(), String::new(), "Installer", Do::Install));
+        out.push(Row::Button(glyph::DOWNLOAD, "Installer RustSnap sur ce PC".into(), String::new(), "Installer", Do::Install));
     }
-    out.push(Row::Button(Icon::Glyph("\u{E774}"), "Code source et versions".into(), "Licence MIT".into(), "Ouvrir la page", Do::Site));
+    out.push(Row::Button(glyph::GLOBE, "Code source et versions".into(), "Licence MIT".into(), "Ouvrir la page", Do::Site));
     out.push(Row::Note("RustSnap est un projet indépendant, sans lien avec Microsoft.".into()));
     out
 }
@@ -1055,13 +1055,19 @@ fn monitor_info(hwnd: HWND) -> R {
 /// Ouvre une fenêtre vide, encore invisible.
 fn create() -> Result<HWND> {
     unsafe {
-        let icon = LoadIconW(Some(crate::hinstance()), PCWSTR(1 as _)).unwrap_or_default();
+        let icon = |size: i32| {
+            LoadImageW(Some(crate::hinstance()), PCWSTR(1 as _), IMAGE_ICON, size, size, LR_SHARED)
+                .map(|h| HICON(h.0))
+                .unwrap_or_default()
+        };
+        let small = |s: f32| icon((16.0 * s) as i32);
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
             hInstance: crate::hinstance(),
-            hIcon: icon,
+            hIcon: icon((32.0 * crate::capture::current_monitor().scale) as i32),
+            hIconSm: small(crate::capture::current_monitor().scale),
             lpszClassName: CLASS,
             ..Default::default()
         };

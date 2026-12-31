@@ -1,6 +1,6 @@
 [package]
 name = "rustsnap"
-version = "2.0.0"
+version = "2.1.0"
 edition = "2024"
 description = "Outil de capture d'écran léger pour Windows"
 license = "MIT"
@@ -32,6 +32,7 @@ windows = { version = "0.101.0", features = [
     "Storage_Search",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
+    "Foundation_Numerics",
     "Win32_Graphics_Direct2D_Common",
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common",
@@ -63,6 +64,7 @@ windows = { version = "0.101.0", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-collections = "0.101.0"
+windows-numerics = "0.101.0"
 
 [build-dependencies]
 winresource = "0.1.34"

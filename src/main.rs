@@ -1,10 +1,12 @@
 #![windows_subsystem = "windows"]
 
 mod capture;
+mod crisp;
 mod editor;
 mod emoji;
 mod gfx;
 mod hook;
+mod icons;
 mod ink;
 mod install;
 mod ocr;

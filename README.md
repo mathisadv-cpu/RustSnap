@@ -1,8 +1,27 @@
 # RustSnap
 
-Outil de capture d'écran pour Windows 10 et 11, écrit en Rust. Il reprend l'interface et les fonctions de l'Outil Capture de Windows 11 et le remplace : un seul `.exe` d'environ 1 Mo, sans dépendance, qui se met à jour tout seul. Projet indépendant, sans lien avec Microsoft.
+Outil de capture d'écran pour Windows 10 et 11, écrit en Rust. Il reprend l'interface et les fonctions de l'Outil Capture de Windows 11 et le remplace : un seul `.exe` de 1,4 Mo, sans dépendance, qui se met à jour tout seul. Projet indépendant, sans lien avec Microsoft.
 
 ![L'éditeur de RustSnap](docs/editeur.png)
+
+## RustSnap face à l'Outil Capture de Windows
+
+| | RustSnap 2.1.0 | Outil Capture 11.2607.23.0 | Écart |
+| --- | --- | --- | --- |
+| **Espace disque** | **1,4 Mo** | 585,5 Mo | 584 Mo de moins |
+| Mémoire, fenêtre ouverte | **4,6 Mo** | 36,7 Mo | 8 fois moins |
+| Mémoire, avec une capture de 1600 × 900 | **30 Mo** | 61 Mo | 2 fois moins |
+| Mémoire, fenêtre fermée | 1,7 Mo | **0 Mo** | RustSnap reste prêt en arrière-plan |
+
+Mesuré le 31 décembre 2026 sur un même PC sous Windows 11 (build 26300). La mémoire est la plage de travail privée, celle qu'affiche le Gestionnaire des tâches. L'espace disque est la taille du dossier de chaque application, sans les composants que l'Outil Capture partage avec d'autres (Windows App Runtime, WinUI).
+
+Pour retirer l'Outil Capture une fois RustSnap installé, dans PowerShell :
+
+```powershell
+Get-AppxPackage Microsoft.ScreenSketch | Remove-AppxPackage
+```
+
+Il se réinstalle depuis le [Microsoft Store](https://apps.microsoft.com/detail/9mz95kl8mr0l).
 
 ## Installation
 
@@ -67,8 +86,8 @@ ISCC.exe installer\rustsnap.iss   # installateur, avec Inno Setup 6
 Pour publier une version, changez `version` dans `Cargo.toml`, validez, puis poussez le tag correspondant. GitHub Actions compile l'application et l'installateur, puis publie la release :
 
 ```powershell
-git tag v2.0.1
-git push origin main v2.0.1
+git tag v2.1.1
+git push origin main v2.1.1
 ```
 
-Licence MIT.
+Licence MIT. Les icônes viennent de [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) de Microsoft, aussi sous licence MIT ([texte](assets/LICENCE-fluent.txt)).
