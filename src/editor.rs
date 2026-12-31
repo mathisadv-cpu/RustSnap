@@ -232,7 +232,13 @@ fn rows() -> Vec<Row> {
         Row::Button(glyph::PAINT, "Thème d'application".into(), theme.into(), "Modifier", Do::Theme),
         Row::Title("À propos"),
         Row::Toggle(glyph::SYNC, "Mises à jour automatiques", "Installées en arrière-plan", Opt::AutoUpdate),
-        Row::Button(glyph::INFO, format!("RustSnap {}", update::VERSION), String::new(), "Rechercher une mise à jour", Do::CheckUpdate),
+        match crate::pending_version() {
+            Some(v) => {
+                let sub = format!("La version {v} est prête");
+                Row::Button(glyph::INFO, format!("RustSnap {}", update::VERSION), sub, "Installer et redémarrer", Do::CheckUpdate)
+            }
+            None => Row::Button(glyph::INFO, format!("RustSnap {}", update::VERSION), String::new(), "Rechercher une mise à jour", Do::CheckUpdate),
+        },
     ]);
     if install::is_installed() {
         out.push(Row::Toggle(glyph::POWER, "Lancer au démarrage de Windows", "", Opt::Autostart));
@@ -1248,6 +1254,22 @@ fn place_video(hwnd: HWND) {
     }
 }
 
+/// Une fenêtre montre une capture ou une vidéo.
+pub fn any_content() -> bool {
+    let all = OPEN.lock().unwrap().clone();
+    all.iter().any(|h| with(HWND(*h as *mut _), |e| !matches!(e.content, Content::Empty)) == Some(true))
+}
+/// Une fenêtre a un contenu ou se trouve au premier plan.
+pub fn in_use() -> bool {
+    let front = unsafe { GetForegroundWindow() }.0 as isize;
+    any_content() || OPEN.lock().unwrap().contains(&front)
+}
+/// Affiche un message dans la dernière fenêtre ; `false` s'il n'y en a pas.
+pub fn tell(text: &str) -> bool {
+    let last = OPEN.lock().unwrap().last().copied();
+    last.map(|h| status(HWND(h as *mut _), text)).is_some()
+}
+
 /// Ferme toutes les fenêtres. `false` si l'utilisateur a préféré garder ses modifications.
 pub fn close_all() -> bool {
     let all = OPEN.lock().unwrap().clone();
@@ -1259,7 +1281,7 @@ pub fn close_all() -> bool {
 
 fn status(hwnd: HWND, text: &str) {
     with(hwnd, |e| e.status = Some(text.into()));
-    unsafe { SetTimer(Some(hwnd), TIMER_STATUS, 2200, None) };
+    unsafe { SetTimer(Some(hwnd), TIMER_STATUS, 3500, None) };
     redraw(hwnd);
 }
 
@@ -1613,7 +1635,7 @@ fn execute(hwnd: HWND, c: Cmd) {
             }
         }
         // Le résultat est déjà dans la bulle d'état.
-        Cmd::Scan | Cmd::Redact => _ = unsafe { SetTimer(Some(hwnd), TIMER_STATUS, 2200, None) },
+        Cmd::Scan | Cmd::Redact => _ = unsafe { SetTimer(Some(hwnd), TIMER_STATUS, 3500, None) },
         Cmd::Copy => copy(hwnd),
         Cmd::Save => _ = save(hwnd),
         Cmd::Share => {

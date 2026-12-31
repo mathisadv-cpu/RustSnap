@@ -49,6 +49,7 @@ const WM_CAPTURE: u32 = WM_APP + 2;
 const WM_UPDATE: u32 = WM_APP + 3;
 const WM_OPEN: u32 = WM_APP + 4;
 const WM_OPEN_LAST: u32 = WM_APP + 5;
+const WM_INSTALL: u32 = WM_APP + 6;
 
 const TIMER_UPDATE: usize = 1;
 const TIMER_INSTALL: usize = 2;
@@ -58,7 +59,7 @@ const TIMER_CLOSE: usize = 4;
 const TIMER_CAPTURE: usize = 10;
 
 const FIRST_CHECK_MS: u32 = 10_000;
-const CHECK_EVERY_MS: u32 = 6 * 3600 * 1000;
+const CHECK_EVERY_MS: u32 = 3600 * 1000;
 /// Laisse au menu le temps de disparaître de l'écran.
 const MENU_FADE_MS: u32 = 250;
 
@@ -93,6 +94,8 @@ static CLICK_OPENS_LAST: AtomicBool = AtomicBool::new(false);
 static LAST: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static QUIT: AtomicBool = AtomicBool::new(false);
+/// Mise à jour demandée par l'utilisateur, qui attend donc une réponse.
+static ASKED: AtomicBool = AtomicBool::new(false);
 static PENDING: Mutex<Option<(String, PathBuf)>> = Mutex::new(None);
 
 pub fn hinstance() -> HINSTANCE {
@@ -425,6 +428,7 @@ fn tray_menu(main: HWND, at: gfx::Pt) {
     to_front(main);
     let recording = RECORDING.load(SeqCst);
     let record = if recording { "Arrêter l'enregistrement" } else { "Nouvel enregistrement" };
+    let update = pending_version().map_or("Rechercher une mise à jour".into(), |v| format!("Installer la version {v}"));
     let list = [
         (item(Some(glyph::CAMERA), "Nouvelle capture", keys::hint(Mode::Region)), 1),
         (item(Some(glyph::VIDEO), record, keys::hint(Mode::Record)), 2),
@@ -435,6 +439,7 @@ fn tray_menu(main: HWND, at: gfx::Pt) {
         (item(Some(glyph::IMAGE), "Ouvrir RustSnap", "").split(), 6),
         (item(Some(glyph::FOLDER), "Ouvrir le dossier des captures", ""), 7),
         (item(Some(glyph::SETTINGS), "Paramètres", ""), 8),
+        (item(Some(glyph::SYNC), &update, ""), 11),
         (item(Some(glyph::CLOSE), "Quitter", "").split(), 9),
     ];
     let (items, ids): (Vec<_>, Vec<_>) = list.into_iter().unzip();
@@ -458,6 +463,12 @@ fn tray_menu(main: HWND, at: gfx::Pt) {
         Some(7) => output::reveal(&output::folder()),
         Some(8) => report(editor::open_settings()),
         Some(9) => post(WM_CLOSE, 0, 0),
+        // La réponse s'affiche dans la fenêtre : les notifications peuvent être coupées.
+        Some(11) => {
+            report(editor::open_settings());
+            editor::tell("Recherche en cours…");
+            check_updates(true);
+        }
         _ => {}
     }
 }
@@ -485,37 +496,62 @@ pub fn apply_hotkeys() {
 
 // ---- Mises à jour ----
 
-pub fn check_updates(manual: bool) {
-    update::check(move |event| post(WM_UPDATE, manual as usize, Box::into_raw(Box::new(event)) as isize));
+/// Version téléchargée, qui attend le bon moment pour s'installer.
+pub fn pending_version() -> Option<String> {
+    PENDING.lock().unwrap().as_ref().map(|p| p.0.clone())
 }
 
-fn on_update(hwnd: HWND, event: update::Event, manual: bool) {
-    match event {
-        update::Event::UpToDate if manual => {
-            notify("RustSnap est à jour", &format!("Version {}", update::VERSION))
+pub fn check_updates(manual: bool) {
+    if manual {
+        ASKED.store(true, SeqCst);
+    }
+    if pending_version().is_some() {
+        return post(WM_INSTALL, 0, 0);
+    }
+    update::check(|event| post(WM_UPDATE, 0, Box::into_raw(Box::new(event)) as isize));
+}
+
+fn on_update(hwnd: HWND, event: update::Event) {
+    // Une demande faite pendant une vérification automatique reçoit aussi sa réponse.
+    let tell = |title: &str, text: &str| {
+        if ASKED.swap(false, SeqCst) && !editor::tell(&format!("{title} : {text}")) {
+            notify(title, text);
         }
-        update::Event::Failed(e) if manual => notify("Mise à jour impossible", &e),
+    };
+    match event {
+        update::Event::UpToDate => tell("RustSnap est à jour", &format!("version {}", update::VERSION)),
+        update::Event::Failed(e) => tell("Mise à jour impossible", &e),
         update::Event::Ready { version, file } => {
-            if manual && editor::any_open() {
-                notify("Mise à jour prête", &format!("La version {version} s'installera à la fermeture de RustSnap."));
-            }
             *PENDING.lock().unwrap() = Some((version, file));
             install_pending(hwnd);
         }
-        _ => {}
     }
 }
 
 fn install_pending(hwnd: HWND) {
-    // On n'interrompt ni une capture ni une retouche : nouvel essai un peu plus tard.
-    if BUSY.load(SeqCst) || RECORDING.load(SeqCst) || editor::any_open() {
+    let Some(version) = pending_version() else { return };
+    let asked = ASKED.swap(false, SeqCst);
+    let busy = BUSY.load(SeqCst) || RECORDING.load(SeqCst);
+    // Sans demande, on n'interrompt ni une capture, ni une retouche, ni la fenêtre utilisée.
+    let mut go = !busy && (asked || !editor::in_use());
+    if asked && busy {
+        editor::tell(&format!("La version {version} s'installera après la capture en cours"));
+    } else if go && asked && editor::any_content() {
+        let q = format!("Installer la version {version} maintenant ?\n\nRustSnap redémarre et ferme ce qui est ouvert.");
+        go = message(None, &q, MB_YESNO | MB_ICONQUESTION) == IDYES;
+    }
+    if !go || !editor::close_all() {
+        // Nouvel essai un peu plus tard.
         unsafe { SetTimer(Some(hwnd), TIMER_INSTALL, 15_000, None) };
         return;
     }
-    let Some((version, file)) = PENDING.lock().unwrap().take() else { return };
-    match update::install(&file) {
+    let Some((_, file)) = PENDING.lock().unwrap().take() else { return };
+    match update::install(&file, if asked { "--updated-open" } else { "--updated" }) {
         Ok(()) => {
             let _ = unsafe { DestroyWindow(hwnd) };
+        }
+        Err(e) if asked => {
+            message(None, &format!("Mise à jour {version} impossible : {e}"), MB_ICONERROR);
         }
         Err(e) => notify(&format!("Mise à jour {version} impossible"), &e),
     }
@@ -548,8 +584,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_UPDATE => {
             let event = unsafe { Box::from_raw(lp.0 as *mut update::Event) };
-            on_update(hwnd, *event, wp.0 != 0);
+            on_update(hwnd, *event);
         }
+        WM_INSTALL => install_pending(hwnd),
         WM_TIMER => match wp.0 {
             TIMER_UPDATE => {
                 unsafe { SetTimer(Some(hwnd), TIMER_UPDATE, CHECK_EVERY_MS, None) };
@@ -628,7 +665,7 @@ fn main() {
             return;
         }
         // L'ancienne version finit de se fermer.
-        "--updated" | "--installed" => {
+        "--updated" | "--updated-open" | "--installed" => {
             if !acquire(15_000) {
                 return;
             }
@@ -702,6 +739,11 @@ fn run(arg: &str) -> windows::core::Result<()> {
         hook::start();
         match arg {
             "--updated" => notify("RustSnap a été mis à jour", &format!("Version {}", update::VERSION)),
+            // Mise à jour demandée depuis les paramètres : on y revient.
+            "--updated-open" => {
+                report(editor::open_settings());
+                editor::tell(&format!("RustSnap a été mis à jour : version {}", update::VERSION));
+            }
             "--background" => {}
             _ => report(editor::open_or_focus()),
         }

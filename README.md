@@ -82,7 +82,7 @@ Avec `Ctrl+E`, la sélection reste à l'écran : ajustez-la, annotez, puis captu
 
 ## Mises à jour
 
-RustSnap consulte les releases de ce dépôt au démarrage puis toutes les 6 heures. Il télécharge la nouvelle version en HTTPS, vérifie son empreinte SHA-256, la met en place et redémarre, jamais pendant une capture ni quand une fenêtre est ouverte. C'est désactivable dans les paramètres. La seule autre connexion est la recherche visuelle, qui envoie l'image à Bing quand vous la demandez.
+RustSnap consulte les releases de ce dépôt au démarrage puis toutes les heures. Il télécharge la nouvelle version en HTTPS, vérifie son empreinte SHA-256, la met en place et redémarre, jamais pendant une capture ni tant qu'une fenêtre est utilisée. Pour ne pas attendre : clic droit sur l'icône, « Rechercher une mise à jour ». L'automatisme est désactivable dans les paramètres. La seule autre connexion est la recherche visuelle, qui envoie l'image à Bing quand vous la demandez.
 
 ## Développement
 
@@ -95,8 +95,8 @@ ISCC.exe installer\rustsnap.iss   # installateur, avec Inno Setup 6
 Pour publier une version, changez `version` dans `Cargo.toml`, validez, puis poussez le tag correspondant. GitHub Actions compile l'application et l'installateur, puis publie la release :
 
 ```powershell
-git tag v2.3.1
-git push origin main v2.3.1
+git tag v2.3.2
+git push origin main v2.3.2
 ```
 
 Licence MIT. Les icônes viennent de [Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) de Microsoft, aussi sous licence MIT ([texte](assets/LICENCE-fluent.txt)).

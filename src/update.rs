@@ -94,10 +94,10 @@ fn exe() -> Res<PathBuf> {
 
 /// Remplace l'exécutable. Windows interdit d'écraser un .exe en cours d'exécution, mais
 /// autorise à le renommer. En cas d'échec, l'ancienne version est remise en place.
-pub fn install(new: &Path) -> Res<()> {
+pub fn install(new: &Path, arg: &str) -> Res<()> {
     let exe = exe()?;
     swap(&exe, new)?;
-    let started = std::process::Command::new(&exe).arg("--updated").spawn();
+    let started = std::process::Command::new(&exe).arg(arg).spawn();
     if let Err(e) = started {
         let _ = std::fs::rename(&exe, new);
         let _ = std::fs::rename(old_path(&exe), &exe);
